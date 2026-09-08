@@ -235,4 +235,5 @@ tombstone, run history, and print explanations without touching the build tree.
 * Unknown facts remain `UNKNOWN`.
 
 ## License
+
 Apache License 2.0. Copyright 2026 Summon Software Labs. No telemetry transmission.

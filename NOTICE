@@ -1,16 +1,16 @@
 State Index
-Copyright 2026 Summon Software Labs.
 
-This product includes software developed by the State Index contributors.
+Copyright 2026 Summon Software Labs
 
-State Index is licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
+State Index is an open-source, vendor-neutral runtime for providing the lookup and index substrate for reusable AI state: what matches a requirement, where it is, and which generation is authoritative.
 
-    http://www.apache.org/licenses/LICENSE-2.0
+This product is licensed under the Apache License, Version 2.0. See the
+LICENSE file in this distribution for the full license text.
 
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
+State Index does not collect or transmit any telemetry. All telemetry is
+written to local files chosen by the operator and never leaves the machine
+running the software.
+
+State Index accepts contributions from individuals and organizations on the
+terms of the Apache License 2.0 without requiring a Contributor License
+Agreement (CLA). See CONTRIBUTING.md for contribution guidance.
