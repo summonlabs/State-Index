@@ -146,7 +146,13 @@ public:
 
     void register_worker(WorkerId worker, WorkerBootId boot) {
         // A fresh boot is always meaningful. If the worker already had a live
-        // boot, the new boot supersedes it as the worker's current incarnation.
+        // boot, the new boot supersedes it as the worker's current incarnation,
+        // and the superseded boot is no longer live.
+        auto prev = worker_incarnation_.find(to_key(worker));
+        if (prev != worker_incarnation_.end() && !(prev->second == boot)) {
+            auto lb = live_boots_.find(to_key(prev->second));
+            if (lb != live_boots_.end() && lb->second == worker) live_boots_.erase(lb);
+        }
         live_boots_[to_key(boot)] = worker;
         worker_incarnation_[to_key(worker)] = boot;
         // Wipe any high-water marks carried from a previous incarnation so a

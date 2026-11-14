@@ -83,6 +83,7 @@ if(STATEINDEX_BUILD_TESTS)
   add_sitest(test_concurrency)
   add_sitest(test_adversarial)
   add_sitest(test_protocol)
+  add_sitest(test_regression)
 
   # Multiprocess proof: needs the coordinator/worker executables and a directory.
   add_executable(test_multiprocess tests/test_multiprocess.cpp)

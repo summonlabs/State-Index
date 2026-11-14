@@ -147,7 +147,7 @@ void StateIndexEngine::set_current(const StateRecord& rec) {
         old_updated.lifecycle = Lifecycle::SUPERSEDED;
         old_updated.is_historical = true;
         old_updated.semantic_digest = old_updated.compute_semantic_digest();
-        indexes_.remove(old_updated);
+        indexes_.remove(*old);
         records_[old_updated.record_id] = old_updated;
         indexes_.insert(old_updated);
         current_[rec.state_id] = rec.record_id;
@@ -235,7 +235,7 @@ MutationVerdictDetail StateIndexEngine::add_location(const StateId& state, State
     StateRecord updated = *rec;
     updated.locations = locs;
     updated.semantic_digest = updated.compute_semantic_digest();
-    indexes_.remove(updated);
+    indexes_.remove(*rec);
     records_[updated.record_id] = updated;
     indexes_.insert(updated);
     return {MutationVerdict::ACCEPTED, "added location " + to_string(loc.placement_id) + " to " + to_string(state)};
@@ -264,7 +264,7 @@ MutationVerdictDetail StateIndexEngine::remove_location(const StateId& state, co
     StateRecord updated = *rec;
     updated.locations = locs;
     updated.semantic_digest = updated.compute_semantic_digest();
-    indexes_.remove(updated);
+    indexes_.remove(*rec);
     records_[updated.record_id] = updated;
     indexes_.insert(updated);
     --accounting_.locations;
@@ -305,7 +305,7 @@ MutationVerdictDetail StateIndexEngine::invalidate(const InvalidationRecord& inv
                 u.lifecycle = Lifecycle::INVALIDATED;
                 u.is_historical = true;
                 u.semantic_digest = u.compute_semantic_digest();
-                indexes_.remove(u);
+                indexes_.remove(*sr);
                 records_[u.record_id] = u;
                 indexes_.insert(u);
                 changed = true;
@@ -364,7 +364,7 @@ MutationVerdictDetail StateIndexEngine::tombstone(const TombstoneRecord& t, cons
             u.lifecycle = Lifecycle::TOMBSTONED;
             u.is_historical = true;
             u.semantic_digest = u.compute_semantic_digest();
-            indexes_.remove(u);
+            indexes_.remove(*rec);
             records_[u.record_id] = u;
             indexes_.insert(u);
         }
