@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 
 #include "stateindex/enums.hpp"
@@ -28,6 +29,14 @@ struct RetrievalEstimate {
     bool restore_required = false;
     Evidence evidence = Evidence::UNKNOWN;
 
+    // Every estimate is a finite amount; anything else has no place in a ranking.
+    [[nodiscard]] bool well_formed() const noexcept {
+        for (const double v : {local_access_cost, expected_latency_ms, expected_bandwidth_mbps, transfer_bytes,
+                               restore_cost, recompute_cost, adaptation_cost})
+            if (!(v >= 0.0 && v <= std::numeric_limits<double>::max())) return false;
+        return true;
+    }
+
     [[nodiscard]] bool known() const noexcept {
         return evidence != Evidence::UNKNOWN;
     }
@@ -46,7 +55,7 @@ struct RetrievalEstimate {
     }
     static RetrievalEstimate deserialize(ByteReader& r) {
         RetrievalEstimate e;
-        e.evidence = static_cast<Evidence>(r.read_u8());
+        e.evidence = read_enum(r, Evidence::SYNTHETIC);
         e.local_access_cost = read_double(r);
         e.expected_latency_ms = read_double(r);
         e.expected_bandwidth_mbps = read_double(r);

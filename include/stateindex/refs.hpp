@@ -52,9 +52,9 @@ struct CompatibilityRef {
         CompatibilityRef c;
         c.id = CompatibilityId::deserialize(r);
         c.generation = CompatibilityGeneration::deserialize(r);
-        c.outcome = static_cast<CompatibilityOutcome>(r.read_u8());
-        c.freshness = static_cast<Freshness>(r.read_u8());
-        c.provenance = static_cast<Evidence>(r.read_u8());
+        c.outcome = read_enum(r, CompatibilityOutcome::INCOMPATIBLE);
+        c.freshness = read_enum(r, Freshness::REVALIDATION_REQUIRED);
+        c.provenance = read_enum(r, Evidence::SYNTHETIC);
         c.evidence_note = r.read_string();
         return c;
     }
@@ -87,8 +87,8 @@ struct ProvenanceRef {
         p.producer = ProducerId::deserialize(r);
         p.source_generation = StateGeneration::deserialize(r);
         p.derivation_digest = r.read_string();
-        p.quality = static_cast<Evidence>(r.read_u8());
-        p.freshness = static_cast<Freshness>(r.read_u8());
+        p.quality = read_enum(r, Evidence::SYNTHETIC);
+        p.freshness = read_enum(r, Freshness::REVALIDATION_REQUIRED);
         return p;
     }
 };
@@ -115,7 +115,7 @@ struct DependencyRef {
         DependencyRef d;
         d.id = DependencyId::deserialize(r);
         d.generation = DependencyGeneration::deserialize(r);
-        d.kind = static_cast<DependencyKind>(r.read_u8());
+        d.kind = read_enum(r, DependencyKind::CONFIG);
         d.target_state = StateId::deserialize(r);
         d.required_generation = StateGeneration::deserialize(r);
         d.required = r.read_u8() != 0;

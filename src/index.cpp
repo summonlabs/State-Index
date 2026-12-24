@@ -81,7 +81,7 @@ std::vector<std::string> SecondaryIndexes::verify(const std::vector<StateRecord>
             if (!contains(getv(by_domain_, loc.domain), sid))
                 errors.emplace_back("by_domain missing " + to_string(sid));
             auto owner = location_owner_.find(loc.placement_id);
-            if (owner == location_owner_.end() || owner->second != sid)
+            if (!rec.is_historical && (owner == location_owner_.end() || owner->second != sid))
                 errors.emplace_back("location_owner mismatch for placement " + to_string(loc.placement_id));
         }
     }

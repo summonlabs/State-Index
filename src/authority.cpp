@@ -4,8 +4,7 @@
 
 namespace stateindex {
 
-MutationVerdictDetail AuthorityRegistry::validate_state_publication(
-    const StateId& state, const MutationEnvelope& env, const StateGeneration new_state_gen) const {
+MutationVerdictDetail AuthorityRegistry::validate_envelope(const MutationEnvelope& env) const {
     // 1. Stale coordinator epoch.
     if (env.coordinator_epoch != epoch_)
         return {MutationVerdict::REJECTED_STALE_EPOCH,
@@ -17,6 +16,18 @@ MutationVerdictDetail AuthorityRegistry::validate_state_publication(
     if (!is_live(env.worker_boot))
         return {MutationVerdict::REJECTED_STALE_BOOT,
                 "WorkerBootId " + to_string(env.worker_boot) + " is not a live incarnation"};
+
+    if (env.worker_id && live_boots_.at(to_key(env.worker_boot)) != env.worker_id)
+        return {MutationVerdict::REJECTED_STALE_BOOT,
+                "WorkerBootId " + to_string(env.worker_boot) + " is not an incarnation of worker " +
+                to_string(env.worker_id)};
+    return {MutationVerdict::ACCEPTED, "live incarnation in the current epoch"};
+}
+
+MutationVerdictDetail AuthorityRegistry::validate_state_publication(
+    const StateId& state, const MutationEnvelope& env, const StateGeneration new_state_gen) const {
+    auto live = validate_envelope(env);
+    if (live.verdict != MutationVerdict::ACCEPTED) return live;
 
     // 3. Generation must be a valid generation.
     if (!new_state_gen.is_set())

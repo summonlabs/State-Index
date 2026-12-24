@@ -5,6 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+include(GNUInstallDirs)
+
 option(STATEINDEX_BUILD_TESTS "Build State Index tests" ON)
 option(STATEINDEX_BUILD_EXAMPLES "Build State Index examples" ON)
 option(STATEINDEX_BUILD_BENCHMARKS "Build State Index benchmarks" ON)
@@ -15,6 +17,7 @@ add_library(stateindex STATIC
   src/authority.cpp
   src/index.cpp
   src/engine.cpp
+  src/persist_file.cpp
 )
 target_include_directories(stateindex PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -31,7 +34,7 @@ endif()
 add_library(StateIndex::stateindex ALIAS stateindex)
 
 # Multiprocess coordinator and worker executables.
-if(MSVC)
+if(WIN32)
   set(SI_SYSTEM_LIBS ws2_32)
 else()
   set(SI_SYSTEM_LIBS "")
@@ -51,6 +54,10 @@ endif()
 
 add_executable(state-index src/cli_main.cpp)
 target_link_libraries(state-index PRIVATE stateindex)
+if(STATEINDEX_ENABLE_SYNTHETIC_DISTRIBUTED)
+  target_sources(state-index PRIVATE src/simulate.cpp)
+  target_compile_definitions(state-index PRIVATE STATEINDEX_SYNTHETIC_DISTRIBUTED=1)
+endif()
 if(MSVC)
   target_compile_options(state-index PRIVATE /W4 /WX /permissive-)
 endif()
@@ -84,10 +91,10 @@ if(STATEINDEX_BUILD_TESTS)
   add_sitest(test_adversarial)
   add_sitest(test_protocol)
   add_sitest(test_regression)
-
+  add_sitest(test_contract)
   # Multiprocess proof: needs the coordinator/worker executables and a directory.
   add_executable(test_multiprocess tests/test_multiprocess.cpp)
-  target_link_libraries(test_multiprocess PRIVATE stateindex)
+  target_link_libraries(test_multiprocess PRIVATE stateindex ${SI_SYSTEM_LIBS})
   target_include_directories(test_multiprocess PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   if(MSVC)
     target_compile_options(test_multiprocess PRIVATE /W4 /WX /permissive-)
@@ -99,14 +106,16 @@ if(STATEINDEX_BUILD_TESTS)
 
   # CUDA proof (optional; requires a CUDA toolkit + device).
   if(STATEINDEX_ENABLE_CUDA_PROOF)
+    if(NOT CMAKE_CUDA_ARCHITECTURES)
+      set(CMAKE_CUDA_ARCHITECTURES native)  # the proof runs on this machine.
+    endif()
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
+    set_source_files_properties(tests/test_cuda.cpp PROPERTIES LANGUAGE CUDA)
     add_executable(test_cuda tests/test_cuda.cpp)
+    set_target_properties(test_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
     target_link_libraries(test_cuda PRIVATE CUDA::cudart stateindex)
     target_include_directories(test_cuda PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    if(NOT MSVC)
-      set_target_properties(test_cuda PROPERTIES CUDA_ARCHITECTURES 120)
-    endif()
     add_test(NAME test_cuda COMMAND test_cuda WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
   endif()
 endif()
@@ -140,7 +149,6 @@ if(STATEINDEX_BUILD_BENCHMARKS)
   endif()
 endif()
 
-include(GNUInstallDirs)
 install(TARGETS stateindex
   EXPORT StateIndexTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}

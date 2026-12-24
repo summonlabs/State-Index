@@ -15,34 +15,42 @@
 using namespace stateindex;
 using namespace siscenario;
 
+// Establishes the content on the device itself.
+__global__ void fill_pattern(float* out, int n, float scale) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        out[i] = static_cast<float>(i) * scale;
+}
+
+// Runs the kernel, copies the buffer back and compares it with the CPU's values.
+static bool established(float* device, int n, float scale) {
+    fill_pattern<<<4, 64>>>(device, n, scale);
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return false;
+    std::vector<float> host(static_cast<std::size_t>(n), -1.0f);
+    if (cudaMemcpy(host.data(), device, static_cast<std::size_t>(n) * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    for (int i = 0; i < n; ++i)
+        if (host[static_cast<std::size_t>(i)] != static_cast<float>(i) * scale) return false;
+    return true;
+}
+
 static void cuda_location_proof() {
     StateIndexEngine eng(CoordinatorEpoch(1));
     WorkerBootId boot(1);
     eng.register_worker(WorkerId(1), boot);
     const StateId st(100);
     const int n = 1024;
+    const DeviceId kDevice(1);   // CUDA ordinal 0; the null id names no device.
 
     int devCount = 0;
     CHECK(cudaGetDeviceCount(&devCount) == cudaSuccess);
-    CHECK(devCount >= 1);  // RTX 5090 present
+    CHECK(devCount >= 1);
     CHECK(cudaSetDevice(0) == cudaSuccess);
-
-    // Deterministic device content: write a host pattern to the device, then
-    // DMA it back and verify CPU parity.
-    std::vector<float> pattern(n);
-    for (int i = 0; i < n; ++i) pattern[i] = static_cast<float>(i) * 0.5f;
 
     float* device_ptr = nullptr;
     CHECK(cudaMalloc(&device_ptr, n * sizeof(float)) == cudaSuccess);
-    CHECK(cudaMemcpy(device_ptr, pattern.data(), n * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
-    std::vector<float> host(n);
-    CHECK(cudaMemcpy(host.data(), device_ptr, n * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
-    bool parity = true;
-    for (int i = 0; i < n; ++i) if (host[i] != pattern[i]) parity = false;
-    CHECK(parity);  // CPU parity verified after a real device write + DMA back
+    CHECK(established(device_ptr, n, 0.5f));
 
     RecordOpts o;
-    o.locations = {{MemoryDomain::CUDA_DEVICE, NodeId(1), DeviceId(0), Health::HEALTHY,
+    o.locations = {{MemoryDomain::CUDA_DEVICE, NodeId(1), kDevice, Health::HEALTHY,
                     Freshness::CURRENT, Evidence::MEASURED, 1.0, 100000.0, 4096.0}};
     auto loc = make_location(o.locations[0], PlacementId((st.value() << 24) | 1), LocationGeneration(1));
     loc.process_handle = reinterpret_cast<std::uint64_t>(device_ptr);
@@ -58,6 +66,7 @@ static void cuda_location_proof() {
     q.locality_preference = {MemoryDomain::CUDA_DEVICE};
     QueryResult res1 = eng.query(q);
     CHECK(res1.found());
+    CHECK(eng.indexes().by_device(kDevice).size() == 1);
     CHECK(res1.provenance == Evidence::MEASURED);
     CHECK(eng.invariant_check().empty());
 
@@ -68,19 +77,19 @@ static void cuda_location_proof() {
     CHECK(rm.verdict == MutationVerdict::ACCEPTED);
     QueryResult res2 = eng.query(q);
     CHECK(!res2.found());
+    CHECK(eng.indexes().by_device(kDevice).empty());
+
+    // The replayed location of the freed buffer does not come back.
+    CHECK(eng.add_location(st, loc, en).verdict != MutationVerdict::ACCEPTED);
+    CHECK(!eng.query(q).found());
 
     // Allocate a fresh buffer under a new generation and re-register.
     float* fresh = nullptr;
     CHECK(cudaMalloc(&fresh, n * sizeof(float)) == cudaSuccess);
-    CHECK(cudaMemcpy(fresh, pattern.data(), n * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
-    std::vector<float> host2(n);
-    CHECK(cudaMemcpy(host2.data(), fresh, n * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
-    bool parity2 = true;
-    for (int i = 0; i < n; ++i) if (host2[i] != pattern[i]) parity2 = false;
-    CHECK(parity2);
+    CHECK(established(fresh, n, 0.25f));
 
     RecordOpts o2;
-    o2.locations = {{MemoryDomain::CUDA_DEVICE, NodeId(1), DeviceId(0), Health::HEALTHY,
+    o2.locations = {{MemoryDomain::CUDA_DEVICE, NodeId(1), kDevice, Health::HEALTHY,
                      Freshness::CURRENT, Evidence::MEASURED, 1.0, 100000.0, 4096.0}};
     auto loc2 = make_location(o2.locations[0], PlacementId((st.value() << 24) | (2ull << 8) | 1), LocationGeneration(2));
     loc2.process_handle = reinterpret_cast<std::uint64_t>(fresh);

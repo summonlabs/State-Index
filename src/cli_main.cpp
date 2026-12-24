@@ -2,12 +2,15 @@
 // Copyright 2026 Summon Software Labs.
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
+#include <filesystem>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "stateindex/stateindex.hpp"
+#include "msgs.hpp"
+#include "simulate.hpp"
 
 using namespace stateindex;
 
@@ -24,7 +27,16 @@ StateKind parse_kind(const std::string& s) {
     if (s == "graph") return StateKind::EXECUTION_GRAPH;
     if (s == "checkpoint") return StateKind::CHECKPOINT;
     if (s == "adapter") return StateKind::ADAPTER;
-    return StateKind::GENERIC_STATE;
+    if (s == "generic") return StateKind::GENERIC_STATE;
+    throw std::invalid_argument("unknown kind: " + s + " (kv tensor artifact kernel graph checkpoint adapter generic)");
+}
+
+MemoryDomain parse_domain(const std::string& s) {
+    if (s == "mem") return MemoryDomain::HOST_MEMORY;
+    if (s == "file") return MemoryDomain::LOCAL_FILESYSTEM;
+    if (s == "cuda") return MemoryDomain::CUDA_DEVICE;
+    if (s == "sync-remote") return MemoryDomain::SYNTHETIC_REMOTE;
+    throw std::invalid_argument("unknown domain: " + s + " (mem file cuda sync-remote)");
 }
 
 StateLocation make_loc(const StateId& st, const StateGeneration& gen, const std::string& domain,
@@ -34,10 +46,7 @@ StateLocation make_loc(const StateId& st, const StateGeneration& gen, const std:
     l.replica_id = ReplicaId(l.placement_id.value());
     l.node_id = NodeId(node);
     l.device_id = device ? DeviceId(device) : DeviceId();
-    l.domain = domain == "cuda" ? MemoryDomain::CUDA_DEVICE
-             : domain == "file" ? MemoryDomain::LOCAL_FILESYSTEM
-             : domain == "sync-remote" ? MemoryDomain::SYNTHETIC_REMOTE
-             : MemoryDomain::HOST_MEMORY;
+    l.domain = parse_domain(domain);
     l.backend = l.domain == MemoryDomain::CUDA_DEVICE ? StorageBackend::CUDA
                : l.domain == MemoryDomain::LOCAL_FILESYSTEM ? StorageBackend::FILE : StorageBackend::MEMORY;
     l.tier = StorageTier::HOT;
@@ -49,9 +58,8 @@ StateLocation make_loc(const StateId& st, const StateGeneration& gen, const std:
     l.access_class = l.domain == MemoryDomain::SYNTHETIC_REMOTE ? AccessClass::REMOTE : AccessClass::LOCAL;
     l.health = Health::HEALTHY;
     l.freshness = Freshness::CURRENT;
-    l.provenance = l.domain == MemoryDomain::SYNTHETIC_REMOTE ? Evidence::SYNTHETIC : Evidence::MEASURED;
-    l.retrieval.expected_latency_ms = l.domain == MemoryDomain::SYNTHETIC_REMOTE ? 50.0 : 1.0;
-    l.retrieval.evidence = l.provenance;
+    // What the user says is reported; nothing was measured here.
+    l.provenance = l.domain == MemoryDomain::SYNTHETIC_REMOTE ? Evidence::SYNTHETIC : Evidence::REPORTED;
     l.authority_epoch = CoordinatorEpoch(1);
     l.authority_boot = WorkerBootId(g_boot);
     return l;
@@ -89,20 +97,11 @@ MutationEnvelope env_for(const StateIndexEngine& eng) {
     return e;
 }
 
-void register_with(StateIndexEngine& eng, const StateRecord& r) {
-    if (!eng.authority().is_live(WorkerBootId(g_boot))) eng.register_worker(WorkerId(1), WorkerBootId(g_boot));
-    MutationEnvelope e = env_for(eng);
-    e.state_generation = r.state_generation;
-    auto v = eng.register_state(r, e);
-    if (v.verdict != MutationVerdict::ACCEPTED)
-        std::cout << "  (register " << to_string(r.state_id) << " gen " << to_string(r.state_generation)
-                  << ": " << to_string(v.verdict) << " " << v.reason << ")\n";
-}
-
 void print_record(const StateRecord& r) {
     std::cout << "StateId=" << to_string(r.state_id) << " Gen=" << to_string(r.state_generation)
               << " Kind=" << to_string(r.kind) << " Lifecycle=" << to_string(r.lifecycle)
               << " Freshness=" << to_string(r.freshness) << " Health=" << to_string(r.health)
+              << " Compatibility=" << (r.compatibility ? std::string(to_string(r.compatibility->outcome)) : "NONE")
               << " Authority=" << to_string(r.authority_boot) << " Digest=" << r.semantic_digest.substr(0, 16) << "\n";
     for (const auto& l : r.locations)
         std::cout << "  Location=" << to_string(l.placement_id) << " Domain=" << to_string(l.domain)
@@ -112,38 +111,25 @@ void print_record(const StateRecord& r) {
                   << " Provenance=" << to_string(l.provenance) << "\n";
 }
 
-void synthetic_distributed(StateIndexEngine& eng) {
-    (void)eng;
-    // 20 deterministic synthetic distributed scenarios.
-    const char* scenarios[] = {
-        "same state on GPU + host",
-        "same state on local + remote tier",
-        "two nodes with replicas",
-        "stale replica",
-        "degraded replica",
-        "incompatible candidate",
-        "compatible-with-adaptation candidate",
-        "exact candidate farther away",
-        "compatible candidate local",
-        "large object vs small object retrieval cost",
-        "backend generation rollover",
-        "node restart",
-        "dependency invalidation",
-        "compatibility generation rollover",
-        "provenance generation rollover",
-        "tombstone prevents stale resurrection",
-        "historical query",
-        "multiple equal candidates deterministic tie-break",
-        "unknown freshness",
-        "unknown compatibility",
-    };
-    for (const auto& s : scenarios) std::cout << "  scenario: " << s << "\n";
+std::uint64_t number(const std::string& text) {
+    std::uint64_t v = 0;
+    if (!parse_number(text, v)) throw std::invalid_argument("not a number: " + text);
+    return v;
+}
+
+// Reports what became of a mutation; an accepted one is kept for the next call.
+int settle(StateIndexEngine& eng, const MutationVerdictDetail& v) {
+    std::cout << to_string(v.verdict) << " " << v.reason << "\n";
+    if (v.verdict != MutationVerdict::ACCEPTED) return 1;
+    eng.save(g_persist);
+    return 0;
 }
 
 }  // namespace
 
 static int benchmark_cmd(const std::string& arg) {
-    std::size_t n = arg.empty() ? 10000 : std::strtoull(arg.c_str(), nullptr, 10);
+    const std::uint64_t n = arg.empty() ? 10000 : number(arg);
+    if (n == 0) throw std::invalid_argument("benchmark needs at least one record");
     StateIndexEngine eng(CoordinatorEpoch(1));
     eng.register_worker(WorkerId(1), WorkerBootId(g_boot));
     // Register n states.
@@ -171,88 +157,109 @@ static int benchmark_cmd(const std::string& arg) {
     return 0;
 }
 
-int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::cout << "usage: state-index <add|show|query|query-kind|locations|supersede|invalidate|tombstone|"
-                     "history|dependencies|explain|simulate|save|recover|benchmark> [args]\n";
-        return 2;
-    }
-    const std::string cmd = argv[1];
-    StateIndexEngine eng(CoordinatorEpoch(1));
-    try { eng.load(g_persist); } catch (...) {}
+static int run(const std::vector<std::string>& args) {
+    const std::string cmd = args.empty() ? "" : args[0];
+    const auto arg = [&](std::size_t i) -> const std::string& {
+        if (i >= args.size()) throw std::invalid_argument(cmd + ": missing argument " + std::to_string(i));
+        return args[i];
+    };
+    const auto arg_or = [&](std::size_t i, const char* fallback) { return i < args.size() ? args[i] : std::string(fallback); };
 
-    if (cmd == "add") {
-        StateId st(std::strtoull(argv[2], nullptr, 10));
-        StateGeneration gen(std::strtoull(argv[3], nullptr, 10));
-        const std::string kind = argc > 4 ? argv[4] : "kv";
-        const std::string domain = argc > 5 ? argv[5] : "mem";
-        const std::uint64_t node = argc > 6 ? std::strtoull(argv[6], nullptr, 10) : 1;
-        const std::uint64_t device = argc > 7 ? std::strtoull(argv[7], nullptr, 10) : 0;
-        register_with(eng, make_rec(st, gen, kind, domain, node, device));
-        print_record(*eng.get_record(StateRecordId((st.value() << 32) | gen.value())));
+    if (cmd == "benchmark") return benchmark_cmd(arg_or(1, ""));
+    if (cmd == "simulate") {
+#ifdef STATEINDEX_SYNTHETIC_DISTRIBUTED
+        return simulate_distributed(std::cout);
+#else
+        std::cout << "simulate needs a build with STATEINDEX_ENABLE_SYNTHETIC_DISTRIBUTED\n";
+        return 1;
+#endif
+    }
+
+    StateIndexEngine eng(CoordinatorEpoch(1));
+    // An index that is there but cannot be read is an error, not an empty index.
+    if (cmd != "recover" && std::filesystem::exists(g_persist)) eng.load(g_persist);
+    eng.register_worker(WorkerId(1), WorkerBootId(g_boot));
+    int rc = 0;
+
+    if (cmd == "add" || cmd == "supersede") {
+        const StateId st(number(arg(1)));
+        const StateGeneration gen(number(arg(2)));
+        const StateRecord r = make_rec(st, gen, arg_or(3, "kv"), arg_or(4, "mem"), number(arg_or(5, "1")), number(arg_or(6, "0")));
+        MutationEnvelope e = env_for(eng);
+        e.state_generation = gen;
+        rc = settle(eng, eng.register_state(r, e));
+        if (rc == 0) print_record(*eng.get_record(r.record_id));
     } else if (cmd == "show" || cmd == "query" || cmd == "explain") {
-        StateId st(std::strtoull(argv[2], nullptr, 10));
-        QueryDescriptor d; d.query_id = QueryId(1); d.state_id = st;
-        QueryResult res = eng.query(d);
-        std::cout << "outcome=" << to_string(res.outcome) << " candidates=" << res.ranked_candidates.size() << "\n";
-        for (const auto& e : res.eliminated)
-            std::cout << "  eliminated " << to_string(e.record_id) << ": " << to_string(e.reason) << " (" << e.note << ")\n";
-        for (const auto& c : res.ranked_candidates)
-            std::cout << "  candidate " << to_string(c.record_id) << " gen " << to_string(c.generation) << ": " << c.summary << "\n";
+        QueryDescriptor d; d.query_id = QueryId(1); d.state_id = StateId(number(arg(1)));
+        const QueryResult res = eng.query(d);
+        if (cmd == "explain") {
+            std::cout << eng.explain_query(d, res);
+        } else {
+            std::cout << "outcome=" << to_string(res.outcome) << " candidates=" << res.ranked_candidates.size() << "\n";
+            for (const auto& e : res.eliminated)
+                std::cout << "  eliminated " << to_string(e.record_id) << ": " << to_string(e.reason) << " (" << e.note << ")\n";
+            for (const auto& c : res.ranked_candidates)
+                std::cout << "  candidate " << to_string(c.record_id) << " gen " << to_string(c.generation) << ": " << c.summary << "\n";
+        }
         if (res.selected_record_id.has_value()) {
             auto rec = eng.get_record(*res.selected_record_id);
             if (rec.has_value()) print_record(*rec);
         }
     } else if (cmd == "query-kind") {
-        StateKind k = parse_kind(argv[2]);
-        QueryDescriptor d; d.query_id = QueryId(2); d.kind = k;
-        QueryResult res = eng.query(d);
+        QueryDescriptor d; d.query_id = QueryId(2); d.kind = parse_kind(arg(1));
+        const QueryResult res = eng.query(d);
         std::cout << "outcome=" << to_string(res.outcome) << " candidates=" << res.ranked_candidates.size() << "\n";
+        for (const auto& c : res.ranked_candidates)
+            if (auto rec = eng.get_record(c.record_id); rec.has_value()) print_record(*rec);
     } else if (cmd == "locations") {
-        StateId st(std::strtoull(argv[2], nullptr, 10));
-        auto rec = eng.get_record(StateRecordId((st.value() << 32) | 1));
-        if (rec) for (const auto& l : rec->locations) std::cout << eng.explain_location(l) << "\n";
-        else std::cout << "state " << to_string(st) << " not found\n";
-    } else if (cmd == "supersede") {
-        StateId st(std::strtoull(argv[2], nullptr, 10));
-        StateGeneration gen(std::strtoull(argv[3], nullptr, 10));
-        register_with(eng, make_rec(st, gen, "kv", "mem", 1, 0));
+        const StateId st(number(arg(1)));
+        const auto locations = eng.locations_of(st);
+        if (locations.empty()) std::cout << "state " << to_string(st) << " has no current location\n";
+        for (const auto& l : locations) std::cout << eng.explain_location(l) << "\n";
     } else if (cmd == "invalidate") {
         InvalidationRecord inv; inv.invalidation_id = InvalidationId(1);
-        inv.state_id = StateId(std::strtoull(argv[2], nullptr, 10));
-        inv.bound_generation = StateGeneration(std::strtoull(argv[3], nullptr, 10));
-        MutationEnvelope e = env_for(eng); e.state_generation = inv.bound_generation;
-        auto v = eng.invalidate(inv, e);
-        std::cout << to_string(v.verdict) << " " << v.reason << "\n";
+        inv.state_id = StateId(number(arg(1)));
+        inv.bound_generation = StateGeneration(number(arg(2)));
+        inv.reason = "command line";
+        inv.evidence = Evidence::REPORTED;
+        rc = settle(eng, eng.invalidate(inv, env_for(eng)));
     } else if (cmd == "tombstone") {
         TombstoneRecord t; t.tombstone_id = TombstoneId(1);
-        t.state_id = StateId(std::strtoull(argv[2], nullptr, 10));
-        t.floor_generation = StateGeneration(std::strtoull(argv[3], nullptr, 10));
-        MutationEnvelope e = env_for(eng); e.state_generation = t.floor_generation;
-        auto v = eng.tombstone(t, e);
-        std::cout << to_string(v.verdict) << " " << v.reason << "\n";
+        t.state_id = StateId(number(arg(1)));
+        t.floor_generation = StateGeneration(number(arg(2)));
+        t.reason = "command line";
+        t.evidence = Evidence::REPORTED;
+        rc = settle(eng, eng.tombstone(t, env_for(eng)));
     } else if (cmd == "history") {
-        StateId st(std::strtoull(argv[2], nullptr, 10));
-        for (const auto& r : eng.history_of(st)) print_record(r);
+        for (const auto& r : eng.history_of(StateId(number(arg(1))))) print_record(r);
     } else if (cmd == "dependencies") {
-        StateId st(std::strtoull(argv[2], nullptr, 10));
-        for (const auto& d : eng.dependencies_of(st)) std::cout << d << "\n";
-    } else if (cmd == "simulate") {
-        synthetic_distributed(eng);
+        for (const auto& d : eng.dependencies_of(StateId(number(arg(1))))) std::cout << d << "\n";
     } else if (cmd == "save") {
-        std::string path = argc > 2 ? argv[2] : g_persist;
+        const std::string path = arg_or(1, g_persist.c_str());
         eng.save(path);
         std::cout << "saved to " << path << "\n";
     } else if (cmd == "recover") {
-        std::string path = argc > 2 ? argv[2] : g_persist;
+        const std::string path = arg_or(1, g_persist.c_str());
         eng.load(path);
+        eng.save(g_persist);
         std::cout << "recovered " << path << " with revalidation required for process-local locations\n";
-    } else if (cmd == "benchmark") {
-        return benchmark_cmd(argc > 2 ? argv[2] : "");
     } else {
-        std::cout << "unknown command: " << cmd << "\n";
+        std::cout << "usage: state-index <add|show|query|query-kind|locations|supersede|invalidate|tombstone|"
+                     "history|dependencies|explain|simulate|save|recover|benchmark> [args]\n";
         return 2;
     }
     std::cout << "accounting: " << eng.accounting().summary() << "\n";
-    return 0;
+    return rc;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return run(std::vector<std::string>(argv + 1, argv + argc));
+    } catch (const std::invalid_argument& e) {
+        std::cerr << "state-index: " << e.what() << "\n";
+        return 2;
+    } catch (const std::exception& e) {
+        std::cerr << "state-index: " << e.what() << "\n";
+        return 1;
+    }
 }

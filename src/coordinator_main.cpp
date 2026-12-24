@@ -19,7 +19,11 @@ int main(int argc, char** argv) {
         std::cerr << "usage: state-index-coordinator <port> [persist-file]\n";
         return 2;
     }
-    const int port = std::atoi(argv[1]);
+    int port = 0;
+    if (!parse_number(argv[1], port) || port < 0 || port > 65535) {
+        std::cerr << "coordinator: not a port: " << argv[1] << "\n";
+        return 2;
+    }
     const std::string persist = (argc >= 3) ? argv[2] : "";
 
     StateIndexEngine engine(CoordinatorEpoch(1));
@@ -29,15 +33,17 @@ int main(int argc, char** argv) {
             try {
                 engine.load(persist);
                 std::cout << "coordinator: recovered from " << persist << "\n";
-            } catch (const std::exception&) {
-                std::cout << "coordinator: no usable persisted file; starting fresh\n";
+            } catch (const std::exception& ex) {
+                // Starting fresh would replace the file with an empty index.
+                std::cerr << "coordinator: cannot recover from " << persist << ": " << ex.what() << "\n";
+                return 1;
             }
         }
     }
 
     try {
         TcpServer server(port);
-        std::cout << "coordinator: listening on port " << port << "\n";
+        std::cout << "coordinator: listening on port " << server.port() << "\n";
         std::cout.flush();
         while (true) {
             tcp_handle conn = server.accept();
@@ -58,7 +64,15 @@ int main(int argc, char** argv) {
                     switch (frame.kind) {
                         case MsgKind::HELLO: {
                             auto [w, b] = unpack_hello(frame.payload);
-                            engine.register_worker(w, b);
+                            // One connection speaks for one incarnation.
+                            if (has_boot && conn_boot != b) engine.unregister_worker(conn_boot);
+                            has_boot = false;
+                            if (!engine.register_worker(w, b)) {
+                                send_frame(conn, MsgKind::MUTATION_RESULT,
+                                           pack_mutation_result(MutationVerdict::REJECTED_STALE_BOOT,
+                                                                "WorkerBootId " + to_string(b) + " cannot become live"));
+                                break;
+                            }
                             conn_boot = b;
                             has_boot = true;
                             send_frame(conn, MsgKind::HELLO_ACK, pack_epoch(engine.epoch()));
@@ -105,6 +119,9 @@ int main(int argc, char** argv) {
                             send_frame(conn, MsgKind::QUERY_RESULT, pack_query_result(res));
                             break;
                         }
+                        case MsgKind::PING:
+                            send_frame(conn, MsgKind::PONG, {});
+                            break;
                         case MsgKind::SAVE: {
                             std::string path = unpack_path(frame.payload);
                             engine.save(path.empty() ? persist : path);
@@ -119,8 +136,8 @@ int main(int argc, char** argv) {
                         }
                         case MsgKind::TERMINATE: {
                             if (!persist.empty()) engine.save(persist);
-                            send_frame(conn, MsgKind::ACK, {});
                             done = true;
+                            send_frame(conn, MsgKind::ACK, {});
                             std::cout << "coordinator: terminating\n";
                             std::cout.flush();
                             break;
@@ -131,8 +148,12 @@ int main(int argc, char** argv) {
                             break;
                     }
                 } catch (const std::exception& ex) {
-                    send_frame(conn, MsgKind::MUTATION_RESULT,
-                               pack_mutation_result(MutationVerdict::REJECTED_NOT_LIVE, std::string("coordinator error: ") + ex.what()));
+                    try {
+                        send_frame(conn, MsgKind::MUTATION_RESULT,
+                                   pack_mutation_result(MutationVerdict::REJECTED_NOT_LIVE, std::string("coordinator error: ") + ex.what()));
+                    } catch (const std::exception&) {
+                        break;  // the client is gone; the others are still served.
+                    }
                 }
             }
             if (has_boot) engine.unregister_worker(conn_boot);

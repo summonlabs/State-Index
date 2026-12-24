@@ -126,6 +126,18 @@ private:
     }
 };
 
+// Reads an enumeration whose values run from `first` to `last`. Any other value
+// is malformed input, never a new kind of fact.
+template <typename E>
+E read_enum(ByteReader& r, E last, E first = static_cast<E>(0)) {
+    std::uint32_t v = 0;
+    if constexpr (sizeof(E) == 2) v = r.read_u16();
+    else v = r.read_u8();
+    if (v < static_cast<std::uint32_t>(first) || v > static_cast<std::uint32_t>(last))
+        throw std::runtime_error("byte reader: undefined enumeration value");
+    return static_cast<E>(v);
+}
+
 }  // namespace stateindex
 
 #endif  // STATEINDEX_BYTEBUF_HPP

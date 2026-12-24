@@ -30,6 +30,10 @@ struct CandidateAssessment {
     bool in_scope = false;
     RejectionReason rejection = RejectionReason::NONE;
     std::string rejection_note;
+    // The record is not what the query asks about, or only a former generation;
+    // neither says anything about the state that is asked for.
+    bool other_subject = false;
+    bool former_generation = false;
     // Named ranking factors (higher = better), aligned with kFactorOrder.
     std::vector<double> factors;
     std::vector<std::string> factor_notes;
@@ -46,7 +50,8 @@ public:
 
     // ---- Authority ----
     AuthorityRegistry& authority() noexcept { return authority_; }
-    void register_worker(WorkerId w, WorkerBootId b);
+    // Returns false when this boot cannot become live (see AuthorityRegistry).
+    bool register_worker(WorkerId w, WorkerBootId b);
     void unregister_worker(WorkerBootId b);
     void advance_epoch();
     CoordinatorEpoch epoch() const noexcept { return authority_.epoch(); }
@@ -112,6 +117,10 @@ private:
     std::unordered_map<StateId, std::vector<StateRecordId>> history_;
     std::vector<InvalidationRecord> invalidations_;
     std::unordered_map<StateId, TombstoneRecord> tombstones_;
+    // Generations through which a state was invalidated, and the location
+    // generations of removed placements: nothing at or below comes back.
+    std::unordered_map<StateId, StateGeneration> invalidated_through_;
+    std::unordered_map<PlacementId, LocationGeneration> removed_through_;
     std::uint64_t invalidation_seq_ = 0;
     bool historical_mode_ = false;
     // One narrow lock at the public-method boundary. Mutations and queries are
@@ -128,7 +137,11 @@ private:
     CandidateAssessment evaluate_candidate(const StateRecord& rec, const QueryDescriptor& q) const;
     std::vector<StateRecordId> initial_candidate_ids(const QueryDescriptor& q) const;
     QueryResult run_query(const QueryDescriptor& q, bool historical);
-    void rebuild_after_load();
+    MutationVerdictDetail refuse(MutationVerdict verdict, std::string reason);
+    std::string location_problem(const StateId& state, const StateLocation& loc) const;
+    void put_record(StateRecord rec);
+    void count_record(const StateRecord& rec, bool add);
+    void refresh_counts();
     void verify_semantic_digest(const StateRecord& rec) const;
 };
 

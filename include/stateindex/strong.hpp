@@ -174,16 +174,12 @@ using PolicyGeneration = Generation<PolicyGenerationTag>;
 // String conversion helpers.
 template <typename Tag>
 inline std::string to_string(const StrongId<Tag>& id) {
-    char buf[20];
-    std::snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(id.value()));
-    return std::string(buf);
+    return std::to_string(id.value());
 }
 
 template <typename Tag>
 inline std::string to_string(const Generation<Tag>& g) {
-    char buf[20];
-    std::snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(g.value()));
-    return std::string(buf);
+    return std::to_string(g.value());
 }
 
 template <typename Tag>

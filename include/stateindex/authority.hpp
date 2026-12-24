@@ -93,6 +93,7 @@ enum class MutationVerdict : std::uint8_t {
     REJECTED_TOMBSTONED = 5,
     REJECTED_NOT_LIVE = 6,
     REJECTED_NON_MONOTONIC = 7,
+    REJECTED_INVALID = 8,   // the request contradicts itself or exceeds a bound
 };
 
 inline std::string to_string(MutationVerdict v) {
@@ -105,6 +106,7 @@ inline std::string to_string(MutationVerdict v) {
         case MutationVerdict::REJECTED_TOMBSTONED: return "REJECTED_TOMBSTONED";
         case MutationVerdict::REJECTED_NOT_LIVE: return "REJECTED_NOT_LIVE";
         case MutationVerdict::REJECTED_NON_MONOTONIC: return "REJECTED_NON_MONOTONIC";
+        case MutationVerdict::REJECTED_INVALID: return "REJECTED_INVALID";
     }
     return "UNKNOWN";
 }
@@ -142,9 +144,19 @@ public:
     CoordinatorEpoch epoch() const noexcept { return epoch_; }
     void advance_epoch() { epoch_ = epoch_.next(); }
     void set_epoch(CoordinatorEpoch e) { epoch_ = e; }
-    void clear_live_workers() { live_boots_.clear(); worker_incarnation_.clear(); }
-
-    void register_worker(WorkerId worker, WorkerBootId boot) {
+    // No incarnation stays live. Which boots a worker has already replaced is
+    // kept: they do not become live again by registering.
+    void clear_live_workers() { live_boots_.clear(); }
+    void clear_state_authority() { tombstone_floor_.clear(); current_authority_.clear(); }
+    // Returns false for a boot that cannot become live: an unset one, one that
+    // its worker has already replaced, or one that belongs to another worker.
+    bool register_worker(WorkerId worker, WorkerBootId boot) {
+        if (!worker || !boot) return false;
+        auto known = boot_worker_.find(to_key(boot));
+        if (known != boot_worker_.end() &&
+            (known->second != worker || current_boot_of(worker) != std::optional<WorkerBootId>(boot)))
+            return false;
+        boot_worker_[to_key(boot)] = worker;
         // A fresh boot is always meaningful. If the worker already had a live
         // boot, the new boot supersedes it as the worker's current incarnation,
         // and the superseded boot is no longer live.
@@ -158,8 +170,8 @@ public:
         // Wipe any high-water marks carried from a previous incarnation so a
         // stale incarnation-local generation cannot fence the fresh boot.
         boot_high_water_.erase(to_key(boot));
+        return true;
     }
-
     void unregister_worker(WorkerBootId boot) {
         auto it = live_boots_.find(to_key(boot));
         if (it != live_boots_.end()) live_boots_.erase(it);
@@ -199,6 +211,10 @@ public:
         return it->second;
     }
 
+    // Validates what every mutation has to present: the current epoch and a live
+    // boot, which is the named worker's own when a worker is named.
+    MutationVerdictDetail validate_envelope(const MutationEnvelope& env) const;
+
     // Validate a state-publication envelope for a given StateId under the
     // "only current generation is authoritative" rule.
     MutationVerdictDetail validate_state_publication(const StateId& state,
@@ -214,6 +230,7 @@ private:
     CoordinatorEpoch epoch_;
     std::unordered_map<std::uint64_t, WorkerId> live_boots_;
     std::unordered_map<std::uint64_t, WorkerBootId> worker_incarnation_;
+    std::unordered_map<std::uint64_t, WorkerId> boot_worker_;  // every boot seen
     std::unordered_map<std::uint64_t, BootHighWater> boot_high_water_;
     std::unordered_map<std::uint64_t, StateGeneration> tombstone_floor_;
     std::unordered_map<std::uint64_t, std::pair<StateGeneration, WorkerBootId>> current_authority_;

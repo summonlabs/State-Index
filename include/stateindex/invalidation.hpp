@@ -67,7 +67,7 @@ struct InvalidationRecord {
         inv.policy_generation = PolicyGeneration::deserialize(r);
         inv.reason = r.read_string();
         inv.timestamp = r.read_i64();
-        inv.evidence = static_cast<Evidence>(r.read_u8());
+        inv.evidence = read_enum(r, Evidence::SYNTHETIC);
         inv.current = r.read_u8() != 0;
         return inv;
     }
@@ -107,7 +107,7 @@ struct TombstoneRecord {
         t.worker_boot = WorkerBootId::deserialize(r);
         t.reason = r.read_string();
         t.timestamp = r.read_i64();
-        t.evidence = static_cast<Evidence>(r.read_u8());
+        t.evidence = read_enum(r, Evidence::SYNTHETIC);
         t.current = r.read_u8() != 0;
         return t;
     }

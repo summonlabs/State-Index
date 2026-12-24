@@ -3,6 +3,7 @@
 #ifndef STATEINDEX_QUERY_HPP
 #define STATEINDEX_QUERY_HPP
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -74,14 +75,14 @@ struct LocationConstraint {
         LocationConstraint c;
         std::uint64_t nd = r.read_u64();
         if (nd > kMaxLocationsPerRecord) throw std::runtime_error("query: domain count exceeds bound");
-        for (std::uint64_t i = 0; i < nd; ++i) c.domains.push_back(static_cast<MemoryDomain>(r.read_u8()));
+        for (std::uint64_t i = 0; i < nd; ++i) c.domains.push_back(read_enum(r, MemoryDomain::SYNTHETIC_REMOTE));
         std::uint64_t nn = r.read_u64();
         if (nn > kMaxLocationsPerRecord) throw std::runtime_error("query: node count exceeds bound");
         for (std::uint64_t i = 0; i < nn; ++i) c.nodes.push_back(NodeId::deserialize(r));
         std::uint64_t ndev = r.read_u64();
         if (ndev > kMaxLocationsPerRecord) throw std::runtime_error("query: device count exceeds bound");
         for (std::uint64_t i = 0; i < ndev; ++i) c.devices.push_back(DeviceId::deserialize(r));
-        c.preferred_access = static_cast<AccessClass>(r.read_u8());
+        c.preferred_access = read_enum(r, AccessClass::SYNTHETIC);
         return c;
     }
 };
@@ -137,7 +138,9 @@ struct QueryDescriptor {
         location_constraint.serialize(w);
         w.push_byte(static_cast<std::uint8_t>(required_freshness));
         w.push_byte(static_cast<std::uint8_t>(required_health));
-        w.push_u64(static_cast<std::uint64_t>(max_retrieval_cost * 1000.0));
+        // Thousandths on the wire. A limit below one stays a limit: 0 is none.
+        const double milli = max_retrieval_cost > 0.0 ? std::min(std::max(max_retrieval_cost * 1000.0, 1.0), 9.0e18) : 0.0;
+        w.push_u64(static_cast<std::uint64_t>(milli));
         w.push_u64(locality_preference.size());
         for (auto d : locality_preference) w.push_byte(static_cast<std::uint8_t>(d));
         w.push_u32(min_replica_count);
@@ -149,15 +152,15 @@ struct QueryDescriptor {
     static QueryDescriptor deserialize(ByteReader& r) {
         QueryDescriptor q;
         q.query_id = QueryId::deserialize(r);
-        if (r.read_u8()) q.kind = static_cast<StateKind>(r.read_u16());
+        if (r.read_u8()) q.kind = read_enum(r, StateKind::GENERIC_STATE, StateKind::KV_STATE);
         if (r.read_u8()) q.state_id = StateId::deserialize(r);
         q.wildcard_state_id = r.read_u8() != 0;
         if (r.read_u8()) q.namespace_id = NamespaceId::deserialize(r);
-        q.generation_rule = static_cast<GenerationRule>(r.read_u8());
+        q.generation_rule = read_enum(r, GenerationRule::AS_OF);
         if (r.read_u8()) q.minimum_generation = StateGeneration::deserialize(r);
         if (r.read_u8()) q.exact_generation = StateGeneration::deserialize(r);
         if (r.read_u8()) q.as_of_generation = StateGeneration::deserialize(r);
-        q.compatibility = static_cast<CompatibilityRequirement>(r.read_u8());
+        q.compatibility = read_enum(r, CompatibilityRequirement::COMPATIBLE_WITH_ADAPTATION);
         std::uint64_t nd = r.read_u64();
         if (nd > kMaxDependenciesPerRecord) throw std::runtime_error("query: dependency requirement count exceeds bound");
         for (std::uint64_t i = 0; i < nd; ++i) q.dependency_requirements.push_back(DependencyRequirement::deserialize(r));
@@ -165,12 +168,12 @@ struct QueryDescriptor {
         if (r.read_u8()) q.owner_id = OwnerId::deserialize(r);
         if (r.read_u8()) q.producer_id = ProducerId::deserialize(r);
         q.location_constraint = LocationConstraint::deserialize(r);
-        q.required_freshness = static_cast<Freshness>(r.read_u8());
-        q.required_health = static_cast<Health>(r.read_u8());
+        q.required_freshness = read_enum(r, Freshness::REVALIDATION_REQUIRED);
+        q.required_health = read_enum(r, Health::UNAVAILABLE);
         q.max_retrieval_cost = static_cast<double>(r.read_u64()) / 1000.0;
         std::uint64_t nl = r.read_u64();
         if (nl > kMaxLocationsPerRecord) throw std::runtime_error("query: locality count exceeds bound");
-        for (std::uint64_t i = 0; i < nl; ++i) q.locality_preference.push_back(static_cast<MemoryDomain>(r.read_u8()));
+        for (std::uint64_t i = 0; i < nl; ++i) q.locality_preference.push_back(read_enum(r, MemoryDomain::SYNTHETIC_REMOTE));
         q.min_replica_count = r.read_u32();
         q.policy_generation = PolicyGeneration::deserialize(r);
         q.query_generation = QueryGeneration::deserialize(r);

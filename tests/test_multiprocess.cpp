@@ -12,16 +12,16 @@
 #include <vector>
 
 #include "stateindex/stateindex.hpp"
+#include "stateindex/tcp.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
 #endif
-
 using namespace stateindex;
 using namespace siscenario;
 
 static std::string g_exe_dir;
-static const int kPort = 39561;
+static int g_port = 0;   // chosen by the system, printed by the coordinator.
 static const char* kPersist = "test_mp_persist.bin";
 
 static std::filesystem::path exe(const std::string& name) {
@@ -64,7 +64,7 @@ static DWORD run_process(const std::string& cmdline, const std::string& outfile)
 
 static HANDLE start_bg(const std::string& cmdline, const std::string& outfile) {
     SECURITY_ATTRIBUTES sa{}; sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
-    HANDLE hf = CreateFileA(outfile.c_str(), GENERIC_WRITE, 0, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE hf = CreateFileA(outfile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     STARTUPINFOA si{}; si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = hf; si.hStdError = hf; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
@@ -84,8 +84,11 @@ static int run_process(const std::string&, const std::string&) { return 0; }
 static void* start_bg(const std::string&, const std::string&) { return nullptr; }
 #endif
 
+static std::string read_file_text(const std::string& path);
+static void delete_file(const std::string& path);
+
 static int worker_run(const std::string& wid, const std::string& boot, const std::string& script, const std::string& log) {
-    std::string cmd = quote(exe("state-index-worker.exe").string()) + " 127.0.0.1 " + std::to_string(kPort) +
+    std::string cmd = quote(exe("state-index-worker.exe").string()) + " 127.0.0.1 " + std::to_string(g_port) +
                       " " + wid + " " + boot + " " + quote((std::filesystem::path(g_exe_dir) / script).string());
     return static_cast<int>(run_process(cmd, (std::filesystem::path(g_exe_dir) / log).string()));
 }
@@ -109,20 +112,41 @@ static void multiprocess_proof() {
     std::filesystem::path base = std::filesystem::path(g_exe_dir);
     delete_file(kPersist);
     const std::string persist_path = (std::filesystem::path(base) / kPersist).string();
-    std::string coord = quote(exe("state-index-coordinator.exe").string()) + " " + std::to_string(kPort) + " " + quote(persist_path);
+    std::string coord = quote(exe("state-index-coordinator.exe").string()) + " 0 " + quote(persist_path);
+
+    // A file that cannot be recovered is refused, and stays for whoever repairs it.
+    { std::ofstream damaged(persist_path, std::ios::binary); damaged << "not an index"; }
+    CHECK(run_process(coord, (base / "refused.log").string()) == 1);
+    CHECK(read_file_text(persist_path) == "not an index");
+    delete_file(persist_path);
 
     HANDLE coord_h = start_bg(coord, (base / "coord.log").string());
     CHECK(coord_h != nullptr);
-
-    // Wait for coordinator to listen by retrying a worker that just pings.
-    bool ready = false;
-    for (int i = 0; i < 100; ++i) {
-        // Try a quick connect: run a worker whose script is empty (just HELLO + disconnect).
-        write_script("mp_wait.txt", "query 1\n");
-        if (worker_run("1", "1", "mp_wait.txt", "w0.log") == 0) { ready = true; break; }
-        Sleep(50);
+    if (coord_h == nullptr) return;
+    // The coordinator prints its port once it listens.
+    const std::string kListening = "listening on port ";
+    DWORD running = STILL_ACTIVE;
+    while (g_port == 0 && GetExitCodeProcess(coord_h, &running) && running == STILL_ACTIVE) {
+        const std::string log = read_file_text((base / "coord.log").string());
+        const std::size_t at = log.find(kListening);
+        if (at != std::string::npos && log.find('\n', at) != std::string::npos)
+            g_port = std::atoi(log.c_str() + at + kListening.size());
+        else Sleep(10);
     }
-    CHECK(ready);
+    CHECK(g_port != 0);
+    if (g_port == 0) { CloseHandle(coord_h); return; }
+
+    // A client that asks and is gone before the answers does not end the service.
+    {
+        const tcp_handle rude = tcp_connect("127.0.0.1", g_port);
+        for (int i = 0; i < 64; ++i) send_frame(rude, MsgKind::PING, {});
+        const linger hard{1, 0};
+        setsockopt(static_cast<SOCKET>(rude), SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&hard), sizeof(hard));
+        tcp_close(rude);
+    }
+
+    write_script("mp_wait.txt", "query 1\n");
+    CHECK(worker_run("1", "1", "mp_wait.txt", "w0.log") == 0);
 
     // Worker A (boot 100): register state 100 gen1, then a replica.
     write_script("mp_a.txt", "register 100 1 kv a mem 1\n");
@@ -132,6 +156,12 @@ static void multiprocess_proof() {
     // Worker A stale replay (same boot 100): must be rejected as stale boot.
     write_script("mp_astale.txt", "boot 999\nregister 100 1 kv a mem 1\n");
     worker_run("1", "100", "mp_astale.txt", "wAstale.log");
+
+    // Worker A restarted as boot 101: the replaced boot 100 cannot come back.
+    write_script("mp_a2.txt", "query 100\n");
+    CHECK(worker_run("1", "101", "mp_a2.txt", "wA2.log") == 0);
+    CHECK(worker_run("1", "100", "mp_a2.txt", "wAold.log") == 1);
+    CHECK(read_file_text((base / "wAold.log").string()).find("REJECTED_STALE_BOOT") != std::string::npos);
 
     // Worker B (boot 200, fresh incarnation): register state 100 gen2 (supersedes) + state 200 gen1.
     write_script("mp_b.txt", "register 100 2 kv b mem 1\nregister 200 1 kv c mem 1\n");
@@ -157,8 +187,9 @@ static void multiprocess_proof() {
     write_script("mp_ctl.txt", "terminate\n");
     worker_run("6", "600", "mp_ctl.txt", "wCtl.log");
 
-    WaitForSingleObject(coord_h, 30000);
-    DWORD ccode = 0; GetExitCodeProcess(coord_h, &ccode);
+    WaitForSingleObject(coord_h, INFINITE);
+    DWORD ccode = 1; GetExitCodeProcess(coord_h, &ccode);
+    CHECK(ccode == 0);
     CloseHandle(coord_h);
 
     // Assertions on worker logs.

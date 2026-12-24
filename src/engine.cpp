@@ -3,34 +3,38 @@
 #include "stateindex/engine.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
-#include <fstream>
-#include <sstream>
+#include <limits>
+#include <set>
 #include <unordered_set>
 
 #include "stateindex/digest.hpp"
 #include "stateindex/limits.hpp"
 #include "stateindex/bytebuf.hpp"
-
+#include "persist_file.hpp"
 namespace stateindex {
 
 namespace {
 constexpr std::uint32_t kPersistMagic = 0x53494944u;  // "SIID"
-constexpr std::uint16_t kPersistVersion = 1;
+// Version 2 adds the removed placements and the policy; version 1 still loads.
+constexpr std::uint16_t kPersistVersion = 2;
 constexpr std::uint64_t kBoundedRecord = kMaxRecordCount;
-
 double inv(double x) { return 1.0 / (x + 1.0); }
 
-std::vector<std::uint8_t> read_file(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("persistence: cannot open " + path);
-    f.seekg(0, std::ios::end);
-    std::streamoff n = f.tellg();
-    if (n < 0) throw std::runtime_error("persistence: cannot read " + path);
-    f.seekg(0, std::ios::beg);
-    std::vector<std::uint8_t> buf(static_cast<std::size_t>(n));
-    if (n > 0) f.read(reinterpret_cast<char*>(buf.data()), n);
-    return buf;
+bool reusable(Lifecycle l);
+// Availability follows the usable locations: the last one going takes it away,
+// the first one coming gives it.
+void follow_locations(StateRecord& rec, bool was_usable, bool demanded) {
+    if (!demanded) return;
+    const bool usable = rec.has_usable_location();
+    if (was_usable == usable) return;
+    const Lifecycle next = usable ? Lifecycle::AVAILABLE : Lifecycle::DEGRADED;
+    if (reusable(rec.lifecycle) && can_transition(rec.lifecycle, next)) rec.lifecycle = next;
+}
+
+bool reusable(Lifecycle l) {
+    return l == Lifecycle::DISCOVERED || l == Lifecycle::AVAILABLE || l == Lifecycle::DEGRADED;
 }
 }  // namespace
 
@@ -56,9 +60,24 @@ const std::vector<RankingFactor>& StateIndexEngine::factor_order() {
 
 StateIndexEngine::StateIndexEngine(CoordinatorEpoch epoch) : authority_(epoch) {}
 
-void StateIndexEngine::register_worker(WorkerId w, WorkerBootId b) { authority_.register_worker(w, b); }
-void StateIndexEngine::unregister_worker(WorkerBootId b) { authority_.unregister_worker(b); }
-void StateIndexEngine::advance_epoch() { authority_.advance_epoch(); }
+bool StateIndexEngine::register_worker(WorkerId w, WorkerBootId b) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    const auto previous = authority_.current_boot_of(w);
+    if (!authority_.register_worker(w, b)) {
+        ++accounting_.stale_mutation_rejections;
+        return false;
+    }
+    if (previous.has_value() && *previous != b) ++accounting_.worker_restarts;
+    return true;
+}
+void StateIndexEngine::unregister_worker(WorkerBootId b) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    authority_.unregister_worker(b);
+}
+void StateIndexEngine::advance_epoch() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    authority_.advance_epoch();
+}
 
 std::optional<StateRecord> StateIndexEngine::get_record(StateRecordId id) const {
     auto it = records_.find(id);
@@ -93,8 +112,7 @@ bool StateIndexEngine::dep_satisfied(const StateRecord& rec) const {
         auto target = find_state(dep.target_state);
         if (!target.has_value()) return false;
         if (target->state_generation < dep.required_generation) return false;
-        if (target->lifecycle == Lifecycle::INVALIDATED || target->lifecycle == Lifecycle::TOMBSTONED)
-            return false;
+        if (!reusable(target->lifecycle) || target->freshness == Freshness::STALE) return false;
     }
     return true;
 }
@@ -128,79 +146,134 @@ std::vector<std::string> StateIndexEngine::dependencies_of(const StateId& state)
     return out;
 }
 
+// ---- Bookkeeping shared by all mutations ----
+
+MutationVerdictDetail StateIndexEngine::refuse(MutationVerdict verdict, std::string reason) {
+    if (verdict == MutationVerdict::REJECTED_DUPLICATE) ++accounting_.duplicate_mutation_rejections;
+    else ++accounting_.stale_mutation_rejections;
+    return {verdict, std::move(reason)};
+}
+
+void StateIndexEngine::count_record(const StateRecord& rec, bool add) {
+    const auto change = [add](std::uint64_t& counter, const char* name) {
+        if (add) ++counter;
+        else Accounting::dec(counter, name);
+    };
+    for (std::size_t i = 0; i < rec.dependencies.size(); ++i) change(accounting_.dependencies, "dependencies");
+    for (const auto& loc : rec.locations) {
+        change(accounting_.locations, "locations");
+        change(accounting_.replicas, "replicas");
+        if (loc.domain == MemoryDomain::CUDA_DEVICE) change(accounting_.cuda_locations, "cuda_locations");
+        if (loc.domain == MemoryDomain::HOST_MEMORY || loc.domain == MemoryDomain::HOST_PINNED)
+            change(accounting_.host_locations, "host_locations");
+        if (loc.domain == MemoryDomain::LOCAL_FILESYSTEM || loc.domain == MemoryDomain::LOCAL_NVME_CLASS ||
+            loc.domain == MemoryDomain::SHARED_FILESYSTEM_CLASS || loc.domain == MemoryDomain::OBJECT_STORAGE_CLASS)
+            change(accounting_.storage_locations, "storage_locations");
+    }
+}
+
+void StateIndexEngine::refresh_counts() {
+    accounting_.logical_states = history_.size();
+    accounting_.current_states = current_.size();
+    accounting_.historical_records = records_.size() - current_.size();
+}
+
+// Stores a new or changed record and keeps digest, indexes and accounting with it.
+void StateIndexEngine::put_record(StateRecord rec) {
+    rec.semantic_digest = rec.compute_semantic_digest();
+    const auto it = records_.find(rec.record_id);
+    if (it != records_.end()) {
+        indexes_.remove(it->second);
+        count_record(it->second, false);
+    } else {
+        history_[rec.state_id].push_back(rec.record_id);
+    }
+    indexes_.insert(rec);
+    count_record(rec, true);
+    const StateRecordId id = rec.record_id;
+    records_[id] = std::move(rec);
+}
+
+// Why a location cannot be stored for this state; empty when it can.
+std::string StateIndexEngine::location_problem(const StateId& state, const StateLocation& loc) const {
+    if (!loc.placement_id) return "location without a placement id";
+    if (!loc.location_generation.is_set()) return "location without a generation";
+    if (!loc.retrieval.well_formed()) return "retrieval estimate is not a finite amount";
+    const auto owner = indexes_.location_owner(loc.placement_id);
+    if (owner.has_value()) {
+        const auto rec = get_record(*owner);
+        if (rec.has_value() && rec->state_id != state && !rec->is_historical)
+            return "placement " + to_string(loc.placement_id) + " belongs to state " + to_string(rec->state_id);
+    }
+    return "";
+}
+
+// The accepted record takes over: it has a higher generation, or the current one
+// belongs to an incarnation that is gone and does not fence a fresh one.
 void StateIndexEngine::set_current(const StateRecord& rec) {
-    auto cit = current_.find(rec.state_id);
-    if (cit != current_.end() && cit->second == rec.record_id) {
-        authority_.set_current_authority(rec.state_id, rec.state_generation, rec.authority_boot);
-        return;
-    }
-    history_[rec.state_id].push_back(rec.record_id);
-    if (cit == current_.end()) {
-        current_[rec.state_id] = rec.record_id;
-        authority_.set_current_authority(rec.state_id, rec.state_generation, rec.authority_boot);
-        return;
-    }
-    auto old = get_record(cit->second);
-    if (old.has_value() && old->state_generation < rec.state_generation) {
+    const auto cit = current_.find(rec.state_id);
+    if (cit != current_.end() && cit->second != rec.record_id) {
         // Supersede the previous current generation. Preserve it for history.
-        StateRecord old_updated = *old;
-        old_updated.lifecycle = Lifecycle::SUPERSEDED;
-        old_updated.is_historical = true;
-        old_updated.semantic_digest = old_updated.compute_semantic_digest();
-        indexes_.remove(*old);
-        records_[old_updated.record_id] = old_updated;
-        indexes_.insert(old_updated);
-        current_[rec.state_id] = rec.record_id;
-        authority_.set_current_authority(rec.state_id, rec.state_generation, rec.authority_boot);
-    } else if (old.has_value() && old->state_generation > rec.state_generation) {
-        // New record is an older historical copy; leave current unchanged.
+        StateRecord old = records_.at(cit->second);
+        if (can_transition(old.lifecycle, Lifecycle::SUPERSEDED)) old.lifecycle = Lifecycle::SUPERSEDED;
+        old.is_historical = true;
+        put_record(std::move(old));
     }
+    current_[rec.state_id] = rec.record_id;
+    authority_.set_current_authority(rec.state_id, rec.state_generation, rec.authority_boot);
 }
 
 MutationVerdictDetail StateIndexEngine::register_state(StateRecord rec, const MutationEnvelope& env) {
     std::lock_guard<std::mutex> lk(mtx_);
     const auto verdict = authority_.validate_state_publication(rec.state_id, env, rec.state_generation);
-    if (verdict.verdict != MutationVerdict::ACCEPTED) {
-        if (verdict.verdict == MutationVerdict::REJECTED_DUPLICATE)
-            ++accounting_.duplicate_mutation_rejections;
-        else
-            ++accounting_.stale_mutation_rejections;
-        return verdict;
-    }
-    if (records_.count(rec.record_id) != 0) {
-        ++accounting_.duplicate_mutation_rejections;
-        return {MutationVerdict::REJECTED_DUPLICATE, "record id " + to_string(rec.record_id) + " already exists"};
-    }
-    if (!rec.state_generation.is_set()) {
-        ++accounting_.stale_mutation_rejections;
-        return {MutationVerdict::REJECTED_GENERATION_REGRESSION, "state generation is unset"};
-    }
-    if (is_tombstoned(rec.state_id, rec.state_generation)) {
-        ++accounting_.stale_mutation_rejections;
-        return {MutationVerdict::REJECTED_TOMBSTONED,
-                "tombstone floor covers generation " + to_string(rec.state_generation) + " of state " + to_string(rec.state_id)};
+    if (verdict.verdict != MutationVerdict::ACCEPTED) return refuse(verdict.verdict, verdict.reason);
+    if (env.state_generation.is_set() && env.state_generation != rec.state_generation)
+        return refuse(MutationVerdict::REJECTED_INVALID, "envelope and record name different state generations");
+    if (!rec.state_id || !rec.record_id)
+        return refuse(MutationVerdict::REJECTED_INVALID, "record without a state id or a record id");
+    if (records_.count(rec.record_id) != 0)
+        return refuse(MutationVerdict::REJECTED_DUPLICATE, "record id " + to_string(rec.record_id) + " already exists");
+    for (const auto& known : history_of(rec.state_id))
+        if (known.state_generation == rec.state_generation)
+            return refuse(MutationVerdict::REJECTED_DUPLICATE,
+                          "state " + to_string(rec.state_id) + " already has generation " + to_string(rec.state_generation));
+    if (is_tombstoned(rec.state_id, rec.state_generation))
+        return refuse(MutationVerdict::REJECTED_TOMBSTONED,
+                      "tombstone floor covers generation " + to_string(rec.state_generation) + " of state " + to_string(rec.state_id));
+    const auto invalidated = invalidated_through_.find(rec.state_id);
+    if (invalidated != invalidated_through_.end() && rec.state_generation <= invalidated->second)
+        return refuse(MutationVerdict::REJECTED_GENERATION_REGRESSION,
+                      "state " + to_string(rec.state_id) + " was invalidated through generation " + to_string(invalidated->second));
+    if (rec.lifecycle == Lifecycle::INVALIDATED || rec.lifecycle == Lifecycle::SUPERSEDED ||
+        rec.lifecycle == Lifecycle::TOMBSTONED || rec.lifecycle == Lifecycle::RETIRED)
+        return refuse(MutationVerdict::REJECTED_INVALID,
+                      "a record cannot be published as " + std::string(to_string(rec.lifecycle)));
+    if (records_.size() >= kBoundedRecord || rec.locations.size() > kMaxLocationsPerRecord ||
+        rec.dependencies.size() > kMaxDependenciesPerRecord)
+        return refuse(MutationVerdict::REJECTED_INVALID, "more records, locations or dependencies than can be recovered");
+    std::set<PlacementId> placements;
+    for (const auto& loc : rec.locations) {
+        std::string problem = location_problem(rec.state_id, loc);
+        if (problem.empty() && !placements.insert(loc.placement_id).second)
+            problem = "placement " + to_string(loc.placement_id) + " is listed twice";
+        if (!problem.empty()) return refuse(MutationVerdict::REJECTED_INVALID, problem);
+        const auto removed = removed_through_.find(loc.placement_id);
+        if (removed != removed_through_.end() && loc.location_generation <= removed->second)
+            return refuse(MutationVerdict::REJECTED_GENERATION_REGRESSION,
+                          "placement " + to_string(loc.placement_id) + " was removed through generation " + to_string(removed->second));
     }
     rec.authority_epoch = env.coordinator_epoch;
     rec.authority_boot = env.worker_boot;
     if (env.record_generation.is_set()) rec.record_generation = env.record_generation;
-    rec.semantic_digest = rec.compute_semantic_digest();
     rec.is_historical = false;
-    records_[rec.record_id] = rec;
-    indexes_.insert(rec);
+    // Being indexed does not make a state available: somebody has to be able to get it.
+    if (policy.demand_usable_location_for_available && rec.lifecycle == Lifecycle::AVAILABLE && !rec.has_usable_location())
+        rec.lifecycle = Lifecycle::DISCOVERED;
+    if (const auto previous = find_state(rec.state_id); previous.has_value())
+        rec.supersedes_generation = previous->state_generation;
+    put_record(rec);
     set_current(rec);
-    ++accounting_.logical_states;
-    ++accounting_.current_states;
-    for (const auto& dep : rec.dependencies) { (void)dep; ++accounting_.dependencies; }
-    for (const auto& loc : rec.locations) {
-        ++accounting_.locations;
-        ++accounting_.replicas;
-        if (loc.domain == MemoryDomain::CUDA_DEVICE) ++accounting_.cuda_locations;
-        if (loc.domain == MemoryDomain::HOST_MEMORY || loc.domain == MemoryDomain::HOST_PINNED)
-            ++accounting_.host_locations;
-        if (loc.domain == MemoryDomain::LOCAL_FILESYSTEM || loc.domain == MemoryDomain::LOCAL_NVME_CLASS ||
-            loc.domain == MemoryDomain::SHARED_FILESYSTEM_CLASS || loc.domain == MemoryDomain::OBJECT_STORAGE_CLASS)
-            ++accounting_.storage_locations;
-    }
+    refresh_counts();
     return {MutationVerdict::ACCEPTED, "registered state " + to_string(rec.state_id) +
             " generation " + to_string(rec.state_generation)};
 }
@@ -208,131 +281,113 @@ MutationVerdictDetail StateIndexEngine::register_state(StateRecord rec, const Mu
 
 MutationVerdictDetail StateIndexEngine::add_location(const StateId& state, StateLocation loc, const MutationEnvelope& env) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (env.coordinator_epoch != authority_.epoch())
-        return {MutationVerdict::REJECTED_STALE_EPOCH, "stale coordinator epoch"};
-    if (!authority_.is_live(env.worker_boot))
-        return {MutationVerdict::REJECTED_STALE_BOOT, "worker boot is not live"};
+    if (const auto v = authority_.validate_envelope(env); v.verdict != MutationVerdict::ACCEPTED)
+        return refuse(v.verdict, v.reason);
     auto rec = find_state(state);
     if (!rec.has_value())
         return {MutationVerdict::REJECTED_NOT_LIVE, "state not found"};
-    // Location generation must be monotonic for this placement.
-    for (const auto& existing : rec->locations) {
-        if (existing.placement_id == loc.placement_id) {
-            if (env.location_generation.is_set() && !(loc.location_generation > existing.location_generation))
-                return {MutationVerdict::REJECTED_GENERATION_REGRESSION,
-                        "location generation not monotonic for placement " + to_string(loc.placement_id)};
-        }
-    }
+    if (env.state_generation.is_set() && env.state_generation != rec->state_generation)
+        return refuse(MutationVerdict::REJECTED_GENERATION_REGRESSION,
+                      "location of generation " + to_string(env.state_generation) + "; generation " +
+                      to_string(rec->state_generation) + " is current");
+    if (env.location_generation.is_set() && env.location_generation != loc.location_generation)
+        return refuse(MutationVerdict::REJECTED_INVALID, "envelope and location name different location generations");
+    if (const std::string problem = location_problem(state, loc); !problem.empty())
+        return refuse(MutationVerdict::REJECTED_INVALID, problem);
+    // Location generation must be monotonic for this placement, also after it
+    // was removed: a replayed addition brings nothing back.
+    LocationGeneration prior;
+    if (const auto removed = removed_through_.find(loc.placement_id); removed != removed_through_.end()) prior = removed->second;
+    StateLocation* existing = nullptr;
+    for (auto& l : rec->locations)
+        if (l.placement_id == loc.placement_id) existing = &l;
+    if (existing != nullptr) prior = std::max(prior, existing->location_generation);
+    if (!AuthorityRegistry::monotonic(loc.location_generation, prior))
+        return refuse(MutationVerdict::REJECTED_GENERATION_REGRESSION,
+                      "location generation not monotonic for placement " + to_string(loc.placement_id));
+    if (existing == nullptr && rec->locations.size() >= kMaxLocationsPerRecord)
+        return refuse(MutationVerdict::REJECTED_INVALID, "more locations than can be recovered");
     loc.authority_epoch = env.coordinator_epoch;
     loc.authority_boot = env.worker_boot;
     if (env.provenance_generation.is_set()) loc.provenance_generation = env.provenance_generation;
-    std::vector<StateLocation> locs = rec->locations;
-    bool replaced = false;
-    for (auto& l : locs) {
-        if (l.placement_id == loc.placement_id) { ++accounting_.locations; l = loc; replaced = true; }
-    }
-    if (!replaced) { locs.push_back(loc); ++accounting_.locations; ++accounting_.replicas; }
-    StateRecord updated = *rec;
-    updated.locations = locs;
-    updated.semantic_digest = updated.compute_semantic_digest();
-    indexes_.remove(*rec);
-    records_[updated.record_id] = updated;
-    indexes_.insert(updated);
-    return {MutationVerdict::ACCEPTED, "added location " + to_string(loc.placement_id) + " to " + to_string(state)};
+    const PlacementId placement = loc.placement_id;
+    const bool was_usable = rec->has_usable_location();
+    if (existing != nullptr) *existing = std::move(loc);
+    else rec->locations.push_back(std::move(loc));
+    follow_locations(*rec, was_usable, policy.demand_usable_location_for_available);
+    put_record(*rec);
+    return {MutationVerdict::ACCEPTED, "added location " + to_string(placement) + " to " + to_string(state)};
 }
 
 
 MutationVerdictDetail StateIndexEngine::remove_location(const StateId& state, const PlacementId& placement, const MutationEnvelope& env) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (env.coordinator_epoch != authority_.epoch())
-        return {MutationVerdict::REJECTED_STALE_EPOCH, "stale coordinator epoch"};
-    if (!authority_.is_live(env.worker_boot))
-        return {MutationVerdict::REJECTED_STALE_BOOT, "worker boot is not live"};
+    if (const auto v = authority_.validate_envelope(env); v.verdict != MutationVerdict::ACCEPTED)
+        return refuse(v.verdict, v.reason);
     auto rec = find_state(state);
     if (!rec.has_value())
         return {MutationVerdict::REJECTED_NOT_LIVE, "state not found"};
-    std::vector<StateLocation> locs;
-    bool found = false;
-    for (const auto& l : rec->locations) {
-        if (l.placement_id == placement) { found = true; continue; }
-        locs.push_back(l);
-    }
-    if (!found) {
+    if (env.state_generation.is_set() && env.state_generation != rec->state_generation)
+        return refuse(MutationVerdict::REJECTED_GENERATION_REGRESSION,
+                      "removal for generation " + to_string(env.state_generation) + "; generation " +
+                      to_string(rec->state_generation) + " is current");
+    const auto it = std::find_if(rec->locations.begin(), rec->locations.end(),
+                                 [&](const StateLocation& l) { return l.placement_id == placement; });
+    if (it == rec->locations.end()) {
         // Duplicate removal is a no-op and never double-decrements accounting.
         return {MutationVerdict::ACCEPTED, "location " + to_string(placement) + " was already absent"};
     }
-    StateRecord updated = *rec;
-    updated.locations = locs;
-    updated.semantic_digest = updated.compute_semantic_digest();
-    indexes_.remove(*rec);
-    records_[updated.record_id] = updated;
-    indexes_.insert(updated);
-    --accounting_.locations;
+    if (env.location_generation.is_set() && env.location_generation < it->location_generation)
+        return refuse(MutationVerdict::REJECTED_GENERATION_REGRESSION,
+                      "removal of an earlier generation of placement " + to_string(placement));
+    if (removed_through_.size() >= kBoundedRecord && removed_through_.count(placement) == 0)
+        return refuse(MutationVerdict::REJECTED_INVALID, "more removed placements than can be recovered");
+    LocationGeneration& removed = removed_through_[placement];
+    removed = std::max(removed, it->location_generation);
+    const bool was_usable = rec->has_usable_location();
+    rec->locations.erase(it);
+    follow_locations(*rec, was_usable, policy.demand_usable_location_for_available);
+    put_record(*rec);
     return {MutationVerdict::ACCEPTED, "removed location " + to_string(placement) + " from " + to_string(state)};
 }
 
 
 MutationVerdictDetail StateIndexEngine::invalidate(const InvalidationRecord& inv, const MutationEnvelope& env) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (env.coordinator_epoch != authority_.epoch())
-        return {MutationVerdict::REJECTED_STALE_EPOCH, "stale coordinator epoch"};
-    if (!authority_.is_live(env.worker_boot))
-        return {MutationVerdict::REJECTED_STALE_BOOT, "worker boot is not live"};
+    if (const auto v = authority_.validate_envelope(env); v.verdict != MutationVerdict::ACCEPTED)
+        return refuse(v.verdict, v.reason);
+    if (!inv.state_id || !inv.bound_generation.is_set())
+        return refuse(MutationVerdict::REJECTED_INVALID, "invalidation without a state id or a bound generation");
+    if (invalidations_.size() >= kBoundedRecord)
+        return refuse(MutationVerdict::REJECTED_INVALID, "more invalidations than can be recovered");
     // A stale invalidation must never invalidate fresher state: if a current
     // record has a generation above the invalidation bound, reject as stale.
-    auto rec = find_state(inv.state_id);
+    const auto rec = find_state(inv.state_id);
     if (rec.has_value() && rec->state_generation > inv.bound_generation)
-        return {MutationVerdict::REJECTED_NON_MONOTONIC,
-                "invalidation bound " + to_string(inv.bound_generation) +
-                " is below current generation " + to_string(rec->state_generation)};
+        return refuse(MutationVerdict::REJECTED_NON_MONOTONIC,
+                      "invalidation bound " + to_string(inv.bound_generation) +
+                      " is below current generation " + to_string(rec->state_generation));
     InvalidationRecord rec_inv = inv;
     rec_inv.invalidation_seq = ++invalidation_seq_;
     rec_inv.coordinator_epoch = env.coordinator_epoch;
     rec_inv.worker_boot = env.worker_boot;
+    rec_inv.current = true;
     if (env.record_generation.is_set()) rec_inv.record_generation = env.record_generation;
     invalidations_.push_back(rec_inv);
     ++accounting_.invalidations;
-    // Mark any current record covered by this invalidation as INVALIDATED and
-    // promote the next-highest eligible generation, if any.
-    auto hist = history_of(inv.state_id);
-    bool changed = false;
-    for (auto& r : hist) {
-        if (r.state_generation <= rec_inv.bound_generation && r.lifecycle != Lifecycle::INVALIDATED) {
-            auto id = r.record_id;
-            auto sr = get_record(id);
-            if (sr.has_value()) {
-                StateRecord u = *sr;
-                u.lifecycle = Lifecycle::INVALIDATED;
-                u.is_historical = true;
-                u.semantic_digest = u.compute_semantic_digest();
-                indexes_.remove(*sr);
-                records_[u.record_id] = u;
-                indexes_.insert(u);
-                changed = true;
-            }
-        }
+    StateGeneration& through = invalidated_through_[inv.state_id];
+    through = std::max(through, inv.bound_generation);
+    // Every generation through the bound is INVALIDATED, the current one with
+    // it; superseded generations above it stay superseded.
+    for (auto& r : history_of(inv.state_id)) {
+        if (r.state_generation > inv.bound_generation || !can_transition(r.lifecycle, Lifecycle::INVALIDATED)) continue;
+        r.lifecycle = Lifecycle::INVALIDATED;
+        r.is_historical = true;
+        put_record(std::move(r));
     }
-    if (changed || rec.has_value()) {
-        // Recompute current from remaining eligible generations (highest).
-        std::optional<StateRecord> best;
-        for (auto rid : history_[inv.state_id]) {
-            auto cand = get_record(rid);
-            if (!cand.has_value()) continue;
-            const bool eligible = cand->lifecycle == Lifecycle::AVAILABLE || cand->lifecycle == Lifecycle::DEGRADED ||
-                                  cand->lifecycle == Lifecycle::DISCOVERED;
-            if (!eligible || is_tombstoned(cand->state_id, cand->state_generation)) continue;
-            if (cand->state_generation <= rec_inv.bound_generation) continue;
-            if (!best.has_value() || cand->state_generation > best->state_generation) best = cand;
-        }
-        if (best.has_value()) {
-            current_[inv.state_id] = best->record_id;
-            ++accounting_.current_states;
-            authority_.set_current_authority(inv.state_id, best->state_generation, best->authority_boot);
-        } else {
-            current_.erase(inv.state_id);
-            authority_.clear_current_authority(inv.state_id);
-        }
-    }
+    current_.erase(inv.state_id);
+    authority_.clear_current_authority(inv.state_id);
+    refresh_counts();
     return {MutationVerdict::ACCEPTED, "invalidated state " + to_string(inv.state_id) +
             " through generation " + to_string(inv.bound_generation)};
 }
@@ -340,40 +395,38 @@ MutationVerdictDetail StateIndexEngine::invalidate(const InvalidationRecord& inv
 
 MutationVerdictDetail StateIndexEngine::tombstone(const TombstoneRecord& t, const MutationEnvelope& env) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (env.coordinator_epoch != authority_.epoch())
-        return {MutationVerdict::REJECTED_STALE_EPOCH, "stale coordinator epoch"};
-    if (!authority_.is_live(env.worker_boot))
-        return {MutationVerdict::REJECTED_STALE_BOOT, "worker boot is not live"};
+    if (const auto v = authority_.validate_envelope(env); v.verdict != MutationVerdict::ACCEPTED)
+        return refuse(v.verdict, v.reason);
+    if (!t.state_id || !t.floor_generation.is_set())
+        return refuse(MutationVerdict::REJECTED_INVALID, "tombstone without a state id or a floor generation");
     TombstoneRecord t2 = t;
     t2.coordinator_epoch = env.coordinator_epoch;
     t2.worker_boot = env.worker_boot;
-    auto it = tombstones_.find(t.state_id);
+    t2.current = true;
+    const auto it = tombstones_.find(t.state_id);
     if (it != tombstones_.end() && it->second.floor_generation >= t2.floor_generation)
-        return {MutationVerdict::REJECTED_STALE_BOOT,
-                "existing tombstone floor " + to_string(it->second.floor_generation) +
-                " already covers " + to_string(t2.floor_generation)};
+        return refuse(it->second.floor_generation == t2.floor_generation ? MutationVerdict::REJECTED_DUPLICATE
+                                                                         : MutationVerdict::REJECTED_NON_MONOTONIC,
+                      "existing tombstone floor " + to_string(it->second.floor_generation) +
+                      " already covers " + to_string(t2.floor_generation));
+    if (it == tombstones_.end() && tombstones_.size() >= kBoundedRecord)
+        return refuse(MutationVerdict::REJECTED_INVALID, "more tombstones than can be recovered");
     tombstones_[t.state_id] = t2;
     authority_.set_tombstone_floor(t.state_id, t2.floor_generation);
     ++accounting_.tombstones;
     // Mark covered records TOMBSTONED and remove current if covered.
-    for (auto rid : history_[t.state_id]) {
-        auto rec = get_record(rid);
-        if (!rec.has_value()) continue;
-        if (rec->state_generation <= t2.floor_generation && rec->lifecycle != Lifecycle::TOMBSTONED) {
-            StateRecord u = *rec;
-            u.lifecycle = Lifecycle::TOMBSTONED;
-            u.is_historical = true;
-            u.semantic_digest = u.compute_semantic_digest();
-            indexes_.remove(*rec);
-            records_[u.record_id] = u;
-            indexes_.insert(u);
-        }
+    for (auto& r : history_of(t.state_id)) {
+        if (r.state_generation > t2.floor_generation || !can_transition(r.lifecycle, Lifecycle::TOMBSTONED)) continue;
+        r.lifecycle = Lifecycle::TOMBSTONED;
+        r.is_historical = true;
+        put_record(std::move(r));
     }
-    auto cur = current_.find(t.state_id);
-    if (cur != current_.end() && is_tombstoned(t.state_id, get_record(cur->second)->state_generation)) {
+    const auto cur = current_.find(t.state_id);
+    if (cur != current_.end() && is_tombstoned(t.state_id, records_.at(cur->second).state_generation)) {
         current_.erase(cur);
         authority_.clear_current_authority(t.state_id);
     }
+    refresh_counts();
     return {MutationVerdict::ACCEPTED, "tombstoned state " + to_string(t.state_id) +
             " through generation " + to_string(t2.floor_generation)};
 }
@@ -382,28 +435,27 @@ void StateIndexEngine::recompute_current() {
     current_.clear();
     std::unordered_map<StateId, StateGeneration> max_gen;
     for (const auto& [id, rec] : records_) {
-        (void)id;
         if (rec.lifecycle == Lifecycle::INVALIDATED || rec.lifecycle == Lifecycle::TOMBSTONED ||
-            rec.lifecycle == Lifecycle::SUPERSEDED)
+            rec.lifecycle == Lifecycle::SUPERSEDED || rec.lifecycle == Lifecycle::RETIRED)
             continue;
         if (is_tombstoned(rec.state_id, rec.state_generation)) continue;
         auto it = max_gen.find(rec.state_id);
         if (it == max_gen.end() || rec.state_generation > it->second) {
             max_gen[rec.state_id] = rec.state_generation;
-            current_[rec.state_id] = rec.record_id;
+            current_[rec.state_id] = id;
         }
     }
-    // Mark non-current records historical.
+    // Mark non-current records historical, and give the current ones back their
+    // place in the authority registry.
     for (auto& [id, rec] : records_) {
-        (void)id;
         auto it = current_.find(rec.state_id);
-        if (it != current_.end() && it->second == rec.record_id) rec.is_historical = false;
-        else rec.is_historical = true;
+        rec.is_historical = it == current_.end() || it->second != id;
+        if (!rec.is_historical) authority_.set_current_authority(rec.state_id, rec.state_generation, rec.authority_boot);
     }
 }
 
 std::vector<StateRecordId> StateIndexEngine::initial_candidate_ids(const QueryDescriptor& q) const {
-    if (q.state_id.has_value()) {
+    if (q.exact_identity()) {
         std::vector<StateRecordId> all = indexes_.by_state(*q.state_id);
         std::sort(all.begin(), all.end());
         return all;
@@ -462,58 +514,84 @@ CandidateAssessment StateIndexEngine::evaluate_candidate(const StateRecord& rec,
         return c;
     };
 
+    const auto unrelated = [&](RejectionReason r, std::string note) {
+        c.other_subject = true;
+        return reject(r, std::move(note));
+    };
+
     // Hard filters: state kind, namespace.
     if (q.kind.has_value() && rec.kind != *q.kind)
-        return reject(RejectionReason::WRONG_STATE_KIND, "kind does not match requested kind");
+        return unrelated(RejectionReason::WRONG_STATE_KIND, "kind does not match requested kind");
     if (q.namespace_id.has_value() && rec.namespace_id != *q.namespace_id)
-        return reject(RejectionReason::WRONG_NAMESPACE, "namespace does not match requested namespace");
+        return unrelated(RejectionReason::WRONG_NAMESPACE, "namespace does not match requested namespace");
     if (q.owner_id.has_value() && rec.owner_id != *q.owner_id)
-        return reject(RejectionReason::INSUFFICIENT_EVIDENCE, "owner does not match requested owner");
+        return unrelated(RejectionReason::INSUFFICIENT_EVIDENCE, "owner does not match requested owner");
     if (q.producer_id.has_value() && rec.producer_id != *q.producer_id)
-        return reject(RejectionReason::INSUFFICIENT_EVIDENCE, "producer does not match requested producer");
+        return unrelated(RejectionReason::INSUFFICIENT_EVIDENCE, "producer does not match requested producer");
 
     // Exact state identity must match when specified.
-    if (q.state_id.has_value() && !q.wildcard_state_id && rec.state_id != *q.state_id)
-        return reject(RejectionReason::WRONG_STATE_KIND, "state id does not match requested identity");
+    if (q.exact_identity() && rec.state_id != *q.state_id)
+        return unrelated(RejectionReason::WRONG_STATE_KIND, "state id does not match requested identity");
 
-    // Content digest.
+    // Content digest. An unknown digest is no mismatch, but no match either.
+    if (!q.content_digest.empty() && rec.content_digest.empty())
+        return reject(RejectionReason::INSUFFICIENT_EVIDENCE, "content digest is unknown");
     if (!q.content_digest.empty() && rec.content_digest != q.content_digest)
-        return reject(RejectionReason::CONTENT_DIGEST_MISMATCH, "content digest does not match requirement");
+        return unrelated(RejectionReason::CONTENT_DIGEST_MISMATCH, "content digest does not match requirement");
 
     // Tombstone and invalidation filters precede the generation rule so a
     // tombstoned record is reported as such rather than merely "not current".
-    if (is_tombstoned(rec.state_id, rec.state_generation))
-        return reject(RejectionReason::TOMBSTONED, "generation covered by a tombstone");
-    if (rec.lifecycle == Lifecycle::INVALIDATED || rec.lifecycle == Lifecycle::TOMBSTONED)
-        return reject(RejectionReason::INVALIDATED, "record lifecycle is " + std::string(to_string(rec.lifecycle)));
-    if (!historical_mode_ && !q.include_invalidated &&
-        (rec.lifecycle == Lifecycle::SUPERSEDED || rec.lifecycle == Lifecycle::RETIRED || rec.lifecycle == Lifecycle::MISSING ||
-         rec.lifecycle == Lifecycle::FAILED))
-        return reject(RejectionReason::NOT_CURRENT, "record is " + std::string(to_string(rec.lifecycle)));
+    // A historical query that asks for them gets these records, too.
+    if (!historical_mode_ || !q.include_invalidated) {
+        if (is_tombstoned(rec.state_id, rec.state_generation))
+            return reject(RejectionReason::TOMBSTONED, "generation covered by a tombstone");
+        if (rec.lifecycle == Lifecycle::INVALIDATED || rec.lifecycle == Lifecycle::TOMBSTONED)
+            return reject(RejectionReason::INVALIDATED, "record lifecycle is " + std::string(to_string(rec.lifecycle)));
+    }
+    // Whatever the generation rule, only a historical query returns a record
+    // that is not the current authority.
+    if (!historical_mode_) {
+        const auto cur = current_.find(rec.state_id);
+        if (cur == current_.end() || cur->second != rec.record_id) {
+            c.former_generation = true;
+            return reject(RejectionReason::NOT_CURRENT,
+                          "generation " + to_string(rec.state_generation) + " is not the current authority");
+        }
+        if (!reusable(rec.lifecycle))
+            return reject(RejectionReason::NOT_CURRENT, "record is " + std::string(to_string(rec.lifecycle)));
+    }
 
-    // Generation rule.
-    const bool is_current_rec = current_.count(rec.state_id) != 0 && current_.at(rec.state_id) == rec.record_id;
-    bool is_current = is_current_rec;
+    // Generation rule. A rule without its generation cannot be decided.
     switch (q.generation_rule) {
         case GenerationRule::CURRENT:
-            if (!historical_mode_ && !is_current)
-                return reject(RejectionReason::NOT_CURRENT,
-                              "generation " + to_string(rec.state_generation) + " is not the current authority");
-            break;
+            break;  // decided above
         case GenerationRule::MINIMUM:
-            if (q.minimum_generation.has_value() && rec.state_generation < *q.minimum_generation)
+            if (!q.minimum_generation.has_value())
+                return reject(RejectionReason::INSUFFICIENT_EVIDENCE, "MINIMUM without a minimum generation");
+            if (rec.state_generation < *q.minimum_generation)
                 return reject(RejectionReason::STALE_GENERATION,
                               "generation " + to_string(rec.state_generation) + " below minimum " + to_string(*q.minimum_generation));
             break;
         case GenerationRule::EXACT:
-            if (q.exact_generation.has_value() && rec.state_generation != *q.exact_generation)
+            if (!q.exact_generation.has_value())
+                return reject(RejectionReason::INSUFFICIENT_EVIDENCE, "EXACT without an exact generation");
+            if (rec.state_generation != *q.exact_generation)
                 return reject(RejectionReason::STALE_GENERATION,
                               "generation " + to_string(rec.state_generation) + " does not equal requested " + to_string(*q.exact_generation));
             break;
         case GenerationRule::AS_OF:
-            if (q.as_of_generation.has_value() && rec.state_generation > *q.as_of_generation)
+            if (!q.as_of_generation.has_value())
+                return reject(RejectionReason::INSUFFICIENT_EVIDENCE, "AS_OF without a generation");
+            if (rec.state_generation > *q.as_of_generation)
                 return reject(RejectionReason::NOT_CURRENT,
                               "generation " + to_string(rec.state_generation) + " is after as-of generation " + to_string(*q.as_of_generation));
+            // The newest generation of that time answers, not an earlier one.
+            for (const auto rid : history_.at(rec.state_id)) {
+                const StateGeneration other = records_.at(rid).state_generation;
+                if (other > rec.state_generation && other <= *q.as_of_generation)
+                    return reject(RejectionReason::NOT_CURRENT,
+                                  "generation " + to_string(other) + " had superseded generation " + to_string(rec.state_generation));
+            }
             break;
         case GenerationRule::ANY:
             break;
@@ -526,6 +604,8 @@ CandidateAssessment StateIndexEngine::evaluate_candidate(const StateRecord& rec,
                           "no compatibility evidence; cannot satisfy a compatibility requirement");
         if (rec.compatibility->outcome == CompatibilityOutcome::UNKNOWN)
             return reject(RejectionReason::INSUFFICIENT_EVIDENCE, "compatibility outcome is UNKNOWN");
+        if (rec.compatibility->freshness == Freshness::STALE)
+            return reject(RejectionReason::INSUFFICIENT_EVIDENCE, "compatibility evidence is stale");
         if (!rec.compatibility->satisfies(q.compatibility))
             return reject(RejectionReason::COMPATIBILITY_MISMATCH,
                           "compatibility outcome " + std::string(to_string(rec.compatibility->outcome)) +
@@ -539,7 +619,7 @@ CandidateAssessment StateIndexEngine::evaluate_candidate(const StateRecord& rec,
             if (dep.target_state != req.target_state) continue;
             found = true;
             auto trec = find_state(req.target_state);
-            if (!trec.has_value() || trec->state_generation < req.minimum_generation)
+            if (req.required && (!trec.has_value() || trec->state_generation < req.minimum_generation))
                 return reject(RejectionReason::DEPENDENCY_MISMATCH,
                               "dependency " + to_string(req.target_state) + " not at required generation");
         }
@@ -554,29 +634,45 @@ CandidateAssessment StateIndexEngine::evaluate_candidate(const StateRecord& rec,
         return reject(RejectionReason::DEPENDENCY_MISMATCH,
                       "a required dependency is invalidated, tombstoned, or stale");
 
-    // Location constraints. Find a suitable location.
+    // Location constraints. Every requirement has to hold for the same location;
+    // the one that removed a location last is reported when none is left.
     std::vector<const StateLocation*> usable;
+    const auto allowed = [](const auto& list, const auto& value) {
+        return list.empty() || std::find(list.begin(), list.end(), value) != list.end();
+    };
+    RejectionReason why = RejectionReason::LOCATION_UNAVAILABLE;
+    std::string why_note = "no usable location matching the location constraints";
     for (const auto& l : rec.locations) {
-        if (!l.usable()) continue;
-        if (!q.location_constraint.domains.empty() &&
-            std::find(q.location_constraint.domains.begin(), q.location_constraint.domains.end(), l.domain) == q.location_constraint.domains.end())
+        if (!l.usable() || !allowed(q.location_constraint.domains, l.domain) ||
+            !allowed(q.location_constraint.nodes, l.node_id) || !allowed(q.location_constraint.devices, l.device_id))
             continue;
-        if (!q.location_constraint.nodes.empty() &&
-            std::find(q.location_constraint.nodes.begin(), q.location_constraint.nodes.end(), l.node_id) == q.location_constraint.nodes.end())
+        if ((!historical_mode_ && l.freshness == Freshness::STALE) ||
+            (q.required_freshness != Freshness::UNKNOWN && freshness_score(l.freshness) < freshness_score(q.required_freshness))) {
+            why = RejectionReason::FRESHNESS_BELOW_REQUIREMENT;
+            why_note = "location freshness " + std::string(to_string(l.freshness)) + " is below requirement";
             continue;
-        if (!q.location_constraint.devices.empty() &&
-            std::find(q.location_constraint.devices.begin(), q.location_constraint.devices.end(), l.device_id) == q.location_constraint.devices.end())
+        }
+        if (q.required_health != Health::UNKNOWN && l.health != q.required_health) {
+            why = RejectionReason::HEALTH_UNACCEPTABLE;
+            why_note = "no location has the required health";
             continue;
+        }
+        if (q.max_retrieval_cost > 0.0 && !l.retrieval.known()) {
+            why = RejectionReason::INSUFFICIENT_EVIDENCE;
+            why_note = "retrieval cost is unknown";
+            continue;
+        }
+        if (q.max_retrieval_cost > 0.0 && !(l.retrieval.local_access_cost <= q.max_retrieval_cost)) {
+            why = RejectionReason::LOCATION_UNAVAILABLE;
+            why_note = "retrieval cost exceeds allowed maximum";
+            continue;
+        }
         usable.push_back(&l);
     }
-    if (usable.empty())
-        return reject(RejectionReason::LOCATION_UNAVAILABLE, "no usable location matching the location constraints");
-    if (q.required_health != Health::UNKNOWN) {
-        bool ok = false;
-        for (auto* l : usable) if (l->health == q.required_health) ok = true;
-        if (!ok) return reject(RejectionReason::HEALTH_UNACCEPTABLE, "no location has the required health");
-    }
+    if (usable.empty()) return reject(why, why_note);
 
+    const AccessClass wanted_access = q.location_constraint.preferred_access != AccessClass::UNKNOWN
+                                          ? q.location_constraint.preferred_access : AccessClass::LOCAL;
     // Choose best placement: prefer locality preference, then health, then low latency.
     const StateLocation* best = nullptr;
     for (auto* l : usable) {
@@ -585,9 +681,9 @@ CandidateAssessment StateIndexEngine::evaluate_candidate(const StateRecord& rec,
             double s = 0.0;
             for (std::size_t i = 0; i < q.locality_preference.size(); ++i)
                 if (x->domain == q.locality_preference[i]) s += double(q.locality_preference.size() - i);
-            if (x->access_class == AccessClass::LOCAL) s += 10.0;
+            if (x->access_class == wanted_access) s += 10.0;
             s += health_score(x->health);
-            s += 1.0 / (x->retrieval.expected_latency_ms + 1.0);
+            if (x->retrieval.known()) s += inv(x->retrieval.expected_latency_ms);
             return s;
         };
         if (rank_of(l) > rank_of(best)) best = l;
@@ -602,11 +698,6 @@ CandidateAssessment StateIndexEngine::evaluate_candidate(const StateRecord& rec,
     // Min replica count.
     if (q.min_replica_count > 0 && static_cast<std::uint32_t>(usable.size()) < q.min_replica_count)
         return reject(RejectionReason::LOCATION_UNAVAILABLE, "replica count below required minimum");
-
-    // Max retrieval cost.
-    if (q.max_retrieval_cost > 0.0 && best->retrieval.local_access_cost > q.max_retrieval_cost)
-        return reject(RejectionReason::LOCATION_UNAVAILABLE,
-                      "retrieval cost exceeds allowed maximum");
 
     // Named ranking factors.
     c.in_scope = true;
@@ -636,7 +727,7 @@ CandidateAssessment StateIndexEngine::evaluate_candidate(const StateRecord& rec,
                 double s = 0.0;
                 for (std::size_t j = 0; j < q.locality_preference.size(); ++j)
                     if (best->domain == q.locality_preference[j]) s += double(q.locality_preference.size() - j);
-                if (best->access_class == AccessClass::LOCAL) s += 10.0;
+                if (best->access_class == wanted_access) s += 10.0;
                 c.factors[i] = s;
                 c.factor_notes[i] = std::string(to_string(best->domain)) + " access=" + to_string(best->access_class);
                 break;
@@ -666,8 +757,8 @@ CandidateAssessment StateIndexEngine::evaluate_candidate(const StateRecord& rec,
                 c.factor_notes[i] = "reuse cost " + std::to_string(best->retrieval.recompute_cost);
                 break;
             case RankingFactor::REPLICA_COUNT:
-                c.factors[i] = static_cast<double>(rec.locations.size());
-                c.factor_notes[i] = std::to_string(rec.locations.size()) + " replicas";
+                c.factors[i] = static_cast<double>(usable.size());
+                c.factor_notes[i] = std::to_string(usable.size()) + " replicas";
                 break;
             case RankingFactor::POLICY_PREFERENCE:
                 c.factors[i] = q.policy_generation.is_set() && rec.policy_generation == q.policy_generation ? 1.0 : 0.0;
@@ -678,6 +769,16 @@ CandidateAssessment StateIndexEngine::evaluate_candidate(const StateRecord& rec,
                 c.factor_notes[i] = "adaptation cost " + std::to_string(best->retrieval.adaptation_cost);
                 break;
         }
+        // An estimate nobody made is not a cost of zero.
+        const RankingFactor f = factor_order()[i];
+        const bool estimate = f == RankingFactor::RETRIEVAL_LATENCY || f == RankingFactor::TRANSFER_BYTES ||
+                              f == RankingFactor::RETRIEVAL_BANDWIDTH || f == RankingFactor::RESTORE_COST ||
+                              f == RankingFactor::REUSE_COST || f == RankingFactor::ADAPTATION_COST;
+        if (estimate && !best->retrieval.known()) {
+            c.factors[i] = 0.0;
+            c.factor_notes[i] = "no retrieval estimate";
+        }
+        if (std::isnan(c.factors[i])) c.factors[i] = -std::numeric_limits<double>::infinity();
     }
     return c;
 }
@@ -704,12 +805,18 @@ QueryResult StateIndexEngine::run_query(const QueryDescriptor& q, const bool his
     const std::vector<StateRecordId> ids = initial_candidate_ids(q);
     std::vector<CandidateAssessment> in_scope;
     std::vector<EliminatedCandidate> eliminated;
+    std::vector<RejectionReason> reasons;   // of records that are what was asked about
+    bool saw_former = false;
     for (const auto rid : ids) {
         auto rec = get_record(rid);
         if (!rec.has_value()) continue;
         CandidateAssessment ca = evaluate_candidate(*rec, q);
         if (ca.in_scope) in_scope.push_back(std::move(ca));
-        else eliminated.push_back({ca.record_id, ca.rejection, ca.rejection_note});
+        else {
+            if (ca.former_generation) saw_former = true;
+            else if (!ca.other_subject) reasons.push_back(ca.rejection);
+            eliminated.push_back({ca.record_id, ca.rejection, ca.rejection_note});
+        }
     }
     std::sort(in_scope.begin(), in_scope.end(), candidate_less);
 
@@ -731,8 +838,8 @@ QueryResult StateIndexEngine::run_query(const QueryDescriptor& q, const bool his
     // Determine outcome.
     if (in_scope.empty()) {
         bool saw_inval = false, saw_stale = false, saw_incompat = false, saw_insuff = false, saw_other = false;
-        for (const auto& e : result.eliminated) {
-            switch (e.reason) {
+        for (const auto reason : reasons) {
+            switch (reason) {
                 case RejectionReason::INVALIDATED: case RejectionReason::TOMBSTONED: saw_inval = true; break;
                 case RejectionReason::STALE_GENERATION: case RejectionReason::NOT_CURRENT:
                 case RejectionReason::FRESHNESS_BELOW_REQUIREMENT: saw_stale = true; break;
@@ -743,11 +850,12 @@ QueryResult StateIndexEngine::run_query(const QueryDescriptor& q, const bool his
             }
         }
         // "only" outcomes require the single category to be present alone.
-        if (ids.empty())
-            result.outcome = QueryOutcome::NOT_FOUND;
+        // Former generations only decide when there is nothing else to go by.
+        if (reasons.empty())
+            result.outcome = saw_former ? QueryOutcome::STALE_ONLY : QueryOutcome::NOT_FOUND;
         else if (saw_inval && !saw_stale && !saw_incompat && !saw_insuff && !saw_other)
             result.outcome = QueryOutcome::INVALIDATED_ONLY;
-        else if (saw_incompat && !saw_stale && !saw_insuff && !saw_inval)
+        else if (saw_incompat && !saw_stale && !saw_insuff && !saw_inval && !saw_other)
             result.outcome = QueryOutcome::INCOMPATIBLE_ONLY;
         else if (saw_stale && !saw_insuff && !saw_other)
             result.outcome = QueryOutcome::STALE_ONLY;
@@ -791,9 +899,13 @@ QueryResult StateIndexEngine::run_query(const QueryDescriptor& q, const bool his
             if (result.selected_placement.has_value()) {
                 for (const auto& l : rec->locations) {
                     if (l.placement_id == *result.selected_placement) {
+                        // The answer is as fresh and healthy as the copy it names.
+                        if (freshness_score(l.freshness) < freshness_score(result.freshness)) result.freshness = l.freshness;
+                        if (health_score(l.health) < health_score(result.health)) result.health = l.health;
                         result.retrieval = l.retrieval;
                         result.provenance = l.provenance;
-                        result.source = l.provenance == Evidence::SYNTHETIC ? "SYNTHETIC" : "PHYSICAL";
+                        result.source = l.provenance == Evidence::SYNTHETIC ? "SYNTHETIC"
+                                      : l.provenance == Evidence::UNKNOWN ? "UNKNOWN" : "PHYSICAL";
                         break;
                     }
                 }
@@ -806,8 +918,13 @@ QueryResult StateIndexEngine::run_query(const QueryDescriptor& q, const bool his
     if (historical) {
         result.notes.push_back("historical query: results are labelled non-current; they are not eligible for current ranking");
         if (!q.include_invalidated)
-            result.notes.push_back("superseded and invalidated records excluded from this historical view");
+            result.notes.push_back("invalidated and tombstoned records excluded from this historical view");
     }
+
+    ++(q.exact_identity() ? accounting_.exact_queries : accounting_.predicate_queries);
+    ++(result.found() ? accounting_.query_hits : accounting_.query_misses);
+    if (result.outcome == QueryOutcome::STALE_ONLY) ++accounting_.stale_only_outcomes;
+    if (result.outcome == QueryOutcome::INCOMPATIBLE_ONLY) ++accounting_.incompatible_only_outcomes;
 
     // Summary.
     std::string sum = "outcome=" + std::string(to_string(result.outcome));
@@ -821,7 +938,7 @@ QueryResult StateIndexEngine::run_query(const QueryDescriptor& q, const bool his
 }
 
 
-QueryResult StateIndexEngine::query(const QueryDescriptor& q) { std::lock_guard<std::mutex> lk(mtx_); return run_query(q, false); }
+QueryResult StateIndexEngine::query(const QueryDescriptor& q) { std::lock_guard<std::mutex> lk(mtx_); return run_query(q, q.historical_only); }
 
 QueryResult StateIndexEngine::query_historical(const QueryDescriptor& q) { std::lock_guard<std::mutex> lk(mtx_); return run_query(q, true); }
 
@@ -840,11 +957,20 @@ void StateIndexEngine::save(const std::string& path) const {
     for (const auto& rec : records) rec.serialize(payload);
     payload.push_u64(invalidations_.size());
     for (const auto& inv : invalidations_) inv.serialize(payload);
-    payload.push_u64(tombstones_.size());
-    for (const auto& [sid, t] : tombstones_) { (void)sid; t.serialize(payload); }
+    std::vector<TombstoneRecord> tombs;
+    for (const auto& [sid, t] : tombstones_) { (void)sid; tombs.push_back(t); }
+    std::sort(tombs.begin(), tombs.end(), [](const auto& a, const auto& b) { return a.state_id < b.state_id; });
+    payload.push_u64(tombs.size());
+    for (const auto& t : tombs) t.serialize(payload);
     authority_.epoch().serialize(payload);
     payload.push_u64(invalidation_seq_);
     accounting_.serialize(payload);
+    std::vector<std::pair<PlacementId, LocationGeneration>> removed(removed_through_.begin(), removed_through_.end());
+    std::sort(removed.begin(), removed.end());
+    payload.push_u64(removed.size());
+    for (const auto& [placement, gen] : removed) { placement.serialize(payload); gen.serialize(payload); }
+    payload.push_byte(policy.allow_historical_current_visibility ? 1 : 0);
+    payload.push_byte(policy.demand_usable_location_for_available ? 1 : 0);
 
     const auto& p = payload.data();
     const std::uint32_t crc = crc32(p.data(), p.size());
@@ -858,27 +984,11 @@ void StateIndexEngine::save(const std::string& path) const {
     file.push_u32(crc);
     file.push_bytes(sha.data(), sha.size());
 
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) throw std::runtime_error("persistence: cannot write " + tmp);
-        const auto& out = file.data();
-        f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
-        f.flush();
-        f.close();
-    }
-    // atomic replace: rename over an existing target on POSIX; on Windows
-    // std::rename refuses to replace, so remove then rename.
-    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-        std::remove(path.c_str());
-        if (std::rename(tmp.c_str(), path.c_str()) != 0)
-            throw std::runtime_error("persistence: cannot rename temp to " + path);
-    }
+    write_file_atomically(path, file.data());
 }
 
 void StateIndexEngine::load(const std::string& path) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    const std::vector<std::uint8_t> bytes = read_file(path);
+    const std::vector<std::uint8_t> bytes = read_whole_file(path);
     if (bytes.size() < 8u + 4u + 32u)
         throw std::runtime_error("persistence: file too short");
     ByteReader hdr(ByteSpan{bytes});
@@ -886,8 +996,8 @@ void StateIndexEngine::load(const std::string& path) {
     if (magic != kPersistMagic) throw std::runtime_error("persistence: bad magic");
     const std::uint16_t version = hdr.read_u16();
     const std::uint16_t reserved = hdr.read_u16();
-    (void)reserved;
-    if (version != kPersistVersion) throw std::runtime_error("persistence: unsupported version");
+    if (reserved != 0) throw std::runtime_error("persistence: malformed header");
+    if (version < 1 || version > kPersistVersion) throw std::runtime_error("persistence: unsupported version");
 
     const std::size_t payload_start = hdr.position();
     if (payload_start > bytes.size() || bytes.size() - payload_start < 4u + 32u)
@@ -904,13 +1014,8 @@ void StateIndexEngine::load(const std::string& path) {
         throw std::runtime_error("persistence: SHA-256 semantic digest mismatch");
 
     ByteReader pr(ByteSpan(bytes.data() + payload_start, payload_len));
-    records_.clear();
-    current_.clear();
-    history_.clear();
-    invalidations_.clear();
-    tombstones_.clear();
-    invalidation_seq_ = 0;
-    accounting_ = Accounting();
+    // Read and checked aside: a refused file leaves this index as it is.
+    StateIndexEngine next;
 
     const std::uint64_t nrec = pr.read_u64();
     if (nrec > kBoundedRecord) throw std::runtime_error("persistence: record count exceeds bound");
@@ -922,35 +1027,50 @@ void StateIndexEngine::load(const std::string& path) {
             throw std::runtime_error("persistence: duplicate record id " + to_string(rec.record_id));
         if (!seen_gens[rec.state_id].insert(rec.state_generation.value()).second)
             throw std::runtime_error("persistence: duplicate or regressing generation for state " + to_string(rec.state_id));
-        verify_semantic_digest(rec);
-        records_[rec.record_id] = rec;
+        if (!rec.state_generation.is_set()) throw std::runtime_error("persistence: record without a state generation");
+        next.verify_semantic_digest(rec);
+        next.records_[rec.record_id] = rec;
     }
     // Rebuild the per-state history map from the canonical records.
-    history_.clear();
-    for (const auto& [rid, rec] : records_) history_[rec.state_id].push_back(rid);
+    for (const auto& [rid, rec] : next.records_) next.history_[rec.state_id].push_back(rid);
 
     const std::uint64_t ninv = pr.read_u64();
     if (ninv > kBoundedRecord) throw std::runtime_error("persistence: invalidation count exceeds bound");
-    for (std::uint64_t i = 0; i < ninv; ++i) invalidations_.push_back(InvalidationRecord::deserialize(pr));
+    for (std::uint64_t i = 0; i < ninv; ++i) {
+        const InvalidationRecord inv = InvalidationRecord::deserialize(pr);
+        StateGeneration& through = next.invalidated_through_[inv.state_id];
+        through = std::max(through, inv.bound_generation);
+        next.invalidations_.push_back(inv);
+    }
 
     const std::uint64_t ntom = pr.read_u64();
     if (ntom > kBoundedRecord) throw std::runtime_error("persistence: tombstone count exceeds bound");
     for (std::uint64_t i = 0; i < ntom; ++i) {
         TombstoneRecord t = TombstoneRecord::deserialize(pr);
-        tombstones_[t.state_id] = t;
+        if (!next.tombstones_.emplace(t.state_id, t).second)
+            throw std::runtime_error("persistence: two tombstones for state " + to_string(t.state_id));
     }
 
-    authority_.clear_live_workers();
-    authority_.set_epoch(CoordinatorEpoch::deserialize(pr));
-    invalidation_seq_ = pr.read_u64();
-    accounting_ = Accounting::deserialize(pr);
-
-    indexes_.rebuild(canonical_records());
+    const CoordinatorEpoch persisted_epoch = CoordinatorEpoch::deserialize(pr);
+    next.invalidation_seq_ = pr.read_u64();
+    next.accounting_ = Accounting::deserialize(pr);
+    next.policy = policy;
+    if (version >= 2) {
+        const std::uint64_t nrem = pr.read_u64();
+        if (nrem > kBoundedRecord) throw std::runtime_error("persistence: removed placement count exceeds bound");
+        for (std::uint64_t i = 0; i < nrem; ++i) {
+            const PlacementId placement = PlacementId::deserialize(pr);
+            next.removed_through_[placement] = LocationGeneration::deserialize(pr);
+        }
+        next.policy.allow_historical_current_visibility = pr.read_u8() != 0;
+        next.policy.demand_usable_location_for_available = pr.read_u8() != 0;
+    }
+    if (pr.remaining() != 0) throw std::runtime_error("persistence: trailing bytes in payload");
 
     // Recovery: physical machine-local freshness must be re-validated. This
     // transition is idempotent: it only mutates locations that are not already
     // marked REVALIDATION_REQUIRED, so a second recovery makes no change.
-    for (auto& [id, rec] : records_) {
+    for (auto& [id, rec] : next.records_) {
         (void)id;
         bool changed = false;
         for (auto& l : rec.locations) {
@@ -969,7 +1089,30 @@ void StateIndexEngine::load(const std::string& path) {
         }
         if (changed) rec.semantic_digest = rec.compute_semantic_digest();
     }
+
+    std::lock_guard<std::mutex> lk(mtx_);
+    records_ = std::move(next.records_);
+    history_ = std::move(next.history_);
+    invalidations_ = std::move(next.invalidations_);
+    tombstones_ = std::move(next.tombstones_);
+    invalidated_through_ = std::move(next.invalidated_through_);
+    removed_through_ = std::move(next.removed_through_);
+    invalidation_seq_ = next.invalidation_seq_;
+    policy = next.policy;
+    // The recovered index is a new coordinator incarnation: no worker is live,
+    // and nothing issued under an earlier epoch, of either index, is current.
+    authority_.clear_live_workers();
+    authority_.clear_state_authority();
+    authority_.set_epoch(std::max(authority_.epoch(), persisted_epoch).next());
+    for (const auto& [sid, t] : tombstones_) authority_.set_tombstone_floor(sid, t.floor_generation);
     recompute_current();
+    indexes_.rebuild(canonical_records());
+    // The totals follow from the records; the history of events is kept.
+    accounting_ = next.accounting_;
+    accounting_.dependencies = accounting_.locations = accounting_.replicas = 0;
+    accounting_.cuda_locations = accounting_.host_locations = accounting_.storage_locations = 0;
+    for (const auto& [id, rec] : records_) { (void)id; count_record(rec, true); }
+    refresh_counts();
 }
 
 
@@ -996,8 +1139,8 @@ std::vector<std::string> StateIndexEngine::invariant_check() const {
             errors.push_back("current record " + to_string(rid) + " has terminal lifecycle " + to_string(rec->lifecycle));
         if (is_tombstoned(sid, rec->state_generation))
             errors.push_back("current record " + to_string(rid) + " is covered by a tombstone");
-        if (policy.demand_usable_location_for_available && !rec->has_usable_location())
-            errors.push_back("current record " + to_string(rid) + " for state " + to_string(sid) + " has no usable location");
+        if (policy.demand_usable_location_for_available && rec->lifecycle == Lifecycle::AVAILABLE && !rec->has_usable_location())
+            errors.push_back("available record " + to_string(rid) + " for state " + to_string(sid) + " has no usable location");
         if (!dep_satisfied(*rec))
             errors.push_back("current record " + to_string(rid) + " has an unsatisfied required dependency");
     }

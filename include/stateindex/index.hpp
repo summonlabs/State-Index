@@ -42,7 +42,9 @@ public:
             add(by_node_, loc.node_id, rec.record_id);
             if (loc.device_id) add(by_device_, loc.device_id, rec.record_id);
             add(by_domain_, loc.domain, rec.record_id);
-            location_owner_[loc.placement_id] = rec.record_id;
+            // A placement that moved on to a newer generation stays with it.
+            if (!rec.is_historical || location_owner_.count(loc.placement_id) == 0)
+                location_owner_[loc.placement_id] = rec.record_id;
         }
         add(by_fresh_, rec.freshness, rec.record_id);
         add(by_health_, rec.health, rec.record_id);
@@ -143,10 +145,9 @@ private:
 
     template <typename Key, typename Val>
     static void add(std::unordered_map<Key, std::vector<Val>>& m, const Key& k, const Val& v) {
-        m[k].push_back(v);
-        auto& vec = m[k];
-        std::sort(vec.begin(), vec.end());
-        vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
+        auto& vec = m[k];   // sorted, without duplicates
+        const auto at = std::lower_bound(vec.begin(), vec.end(), v);
+        if (at == vec.end() || *at != v) vec.insert(at, v);
     }
 
     template <typename Key, typename Val>

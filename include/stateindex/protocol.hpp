@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -85,6 +86,7 @@ inline std::uint32_t crc32_over_two(const std::uint8_t* a, std::size_t an,
 // Encode a frame: header [magic|version|kind|len] (16) + crc (4) + reserved (4)
 // + payload. CRC is over the 16-byte header prefix plus the payload.
 inline std::vector<std::uint8_t> encode_frame(MsgKind kind, const std::uint8_t* payload, std::size_t len) {
+    if (len > kMaxFrameBytes) throw std::runtime_error("protocol: frame too large");  // no receiver accepts it.
     ByteWriter hdr;
     hdr.push_u32(kProtocolMagic);
     hdr.push_u16(kProtocolVersion);

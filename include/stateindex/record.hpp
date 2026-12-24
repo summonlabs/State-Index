@@ -128,7 +128,7 @@ struct StateRecord {
         rec.state_id = StateId::deserialize(r);
         rec.state_generation = StateGeneration::deserialize(r);
         rec.record_generation = RecordGeneration::deserialize(r);
-        rec.kind = static_cast<StateKind>(r.read_u16());
+        rec.kind = read_enum(r, StateKind::GENERIC_STATE, StateKind::KV_STATE);
         rec.namespace_id = NamespaceId::deserialize(r);
         rec.owner_id = OwnerId::deserialize(r);
         rec.producer_id = ProducerId::deserialize(r);
@@ -142,9 +142,9 @@ struct StateRecord {
         std::uint64_t nloc = r.read_u64();
         if (nloc > kMaxLocationsPerRecord) throw std::runtime_error("record: location count exceeds bound");
         for (std::uint64_t i = 0; i < nloc; ++i) rec.locations.push_back(StateLocation::deserialize(r));
-        rec.lifecycle = static_cast<Lifecycle>(r.read_u8());
-        rec.freshness = static_cast<Freshness>(r.read_u8());
-        rec.health = static_cast<Health>(r.read_u8());
+        rec.lifecycle = read_enum(r, Lifecycle::FAILED);
+        rec.freshness = read_enum(r, Freshness::REVALIDATION_REQUIRED);
+        rec.health = read_enum(r, Health::UNAVAILABLE);
         rec.policy_generation = PolicyGeneration::deserialize(r);
         rec.authority_epoch = CoordinatorEpoch::deserialize(r);
         rec.authority_boot = WorkerBootId::deserialize(r);

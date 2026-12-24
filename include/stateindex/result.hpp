@@ -120,15 +120,15 @@ struct QueryResult {
         q.query_id = QueryId::deserialize(r);
         q.query_plan_id = QueryPlanId::deserialize(r);
         q.query_generation = QueryGeneration::deserialize(r);
-        q.outcome = static_cast<QueryOutcome>(r.read_u8());
+        q.outcome = read_enum(r, QueryOutcome::INSUFFICIENT_EVIDENCE);
         if (r.read_u8()) q.selected_record_id = StateRecordId::deserialize(r);
         if (r.read_u8()) q.selected_generation = StateGeneration::deserialize(r);
         if (r.read_u8()) q.selected_placement = PlacementId::deserialize(r);
         if (r.read_u8()) q.selected_state_id = StateId::deserialize(r);
         q.compatibility_outcome = r.read_string();
-        q.freshness = static_cast<Freshness>(r.read_u8());
-        q.health = static_cast<Health>(r.read_u8());
-        q.provenance = static_cast<Evidence>(r.read_u8());
+        q.freshness = read_enum(r, Freshness::REVALIDATION_REQUIRED);
+        q.health = read_enum(r, Health::UNAVAILABLE);
+        q.provenance = read_enum(r, Evidence::SYNTHETIC);
         q.authority_boot = r.read_string();
         q.source = r.read_string();
         std::uint64_t nc = r.read_u64();
@@ -141,7 +141,7 @@ struct QueryResult {
             std::uint64_t nf = r.read_u64();
             if (nf > 64) throw std::runtime_error("query result: factor count exceeds bound");
             for (std::uint64_t j = 0; j < nf; ++j) {
-                auto f = static_cast<RankingFactor>(r.read_u8());
+                auto f = read_enum(r, RankingFactor::ADAPTATION_COST);
                 std::uint64_t bits = r.read_u64(); double v; std::memcpy(&v, &bits, sizeof(v));
                 c.factors.emplace_back(f, v);
             }
@@ -156,7 +156,7 @@ struct QueryResult {
         for (std::uint64_t i = 0; i < ne; ++i) {
             EliminatedCandidate e;
             e.record_id = StateRecordId::deserialize(r);
-            e.reason = static_cast<RejectionReason>(r.read_u8());
+            e.reason = read_enum(r, RejectionReason::SIZE_OUT_OF_RANGE);
             e.note = r.read_string();
             q.eliminated.push_back(std::move(e));
         }
